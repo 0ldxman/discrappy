@@ -51,6 +51,8 @@ export interface Message {
   hidden: boolean;
   scene_title: string; // непустой — сообщение открывает сцену
   note: string;
+  sender: string;      // ник Discord отправителя (не имя персонажа)
+  sender_id: string;
 }
 
 export interface MessagePage {
@@ -117,6 +119,45 @@ export interface SplitPreviewItem {
 export interface SplitPreview {
   changed: number;
   items: SplitPreviewItem[];
+}
+
+// Чем считать размеченный кусок. "auto" — решать по составу сообщения.
+export type MarkupRole = "auto" | Exclude<Role, "">;
+
+export interface MarkupProfile {
+  strong: MarkupRole; // **жирное**
+  em: MarkupRole;     // *курсив*, _курсив_
+  plain: MarkupRole;  // неразмеченный текст
+  strip_markup: boolean;
+}
+
+export const DEFAULT_MARKUP: MarkupProfile = {
+  strong: "auto", em: "auto", plain: "auto", strip_markup: true,
+};
+
+export interface RunPrefs {
+  markup: MarkupProfile;
+  /** Переопределения профиля для отдельных персонажей: конвенция — свойство игрока. */
+  author_markup: Record<string, MarkupProfile>;
+  /** id Discord → ник (не имя персонажа: игрок может вести нескольких). */
+  mentions: Record<string, string>;
+}
+
+export interface MentionItem {
+  id: string;
+  count: number;
+  name: string;
+}
+
+export interface Audit {
+  total: number;
+  no_role: number;
+  splittable: number;
+  mergeable: number;
+  ooc: number;
+  hidden: number;
+  scenes: number;
+  unresolved_mentions: number;
 }
 
 export type ExportFormat = "txt" | "obsidian" | "story" | "csv" | "json";

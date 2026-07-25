@@ -150,6 +150,9 @@ async def _run_job(job: Job, params: dict) -> None:
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         job.output_path = OUTPUT_DIR / f"{job.id}{ext}"
         characters: set[str] = set()
+        # Ники упомянутых: Discord отдаёт их в каждом сообщении, а по одному id
+        # персонажа не восстановить — игрок может вести нескольких.
+        mention_names: dict[str, str] = {}
 
         # Каждый скрэппинг — «прогон» в БД; строки сохраняем туда (таблица-лог).
         title = ", ".join(c.get("name", str(c["id"])) for c in channels)[:200]
@@ -189,6 +192,14 @@ async def _run_job(job: Job, params: dict) -> None:
                     author = msg.get("author", {})
                     author_id = int(author.get("id", 0))
                     created = datetime.fromisoformat(msg["timestamp"])
+                    for user in msg.get("mentions") or []:
+                        nick = user.get("global_name") or user.get("username")
+                        if user.get("id") and nick:
+                            mention_names[str(user["id"])] = nick
+
+                    sender_id, sender = _sender_of(msg)
+                    if sender_id and sender:
+                        mention_names.setdefault(sender_id, sender)
 
                     async def _write(nm, txt, kind):
                         nonlocal total_lines
@@ -197,7 +208,8 @@ async def _run_job(job: Job, params: dict) -> None:
                         characters.add(nm.strip())
                         db.add_message(job.id, chat_id=ch_id, chat_name=ch_name,
                                        created_at=created, author=nm, author_id=author_id,
-                                       content=txt, kind=kind, discord_msg_id=msg["id"])
+                                       content=txt, kind=kind, discord_msg_id=msg["id"],
+                                       sender=sender, sender_id=sender_id)
                         await emit({"type": "line", "channel": ch_name,
                                     "ts": core.format_timestamp(created, cfg),
                                     "name": nm.strip(), "text": txt.strip()})
@@ -227,6 +239,9 @@ async def _run_job(job: Job, params: dict) -> None:
                 out.write("\n## Персонажи\n\n")
                 for nm in sorted(characters):
                     out.write(f"- [[{core._wikilink(nm)}]]\n")
+
+        if mention_names:
+            db.update_prefs(job.id, {"mentions": mention_names})
 
         await emit({"type": "progress", "seen": total_seen, "lines": total_lines,
                     "percent": 100.0, "eta": 0})
@@ -472,15 +487,21 @@ async def api_delete_run(run_id: str) -> dict:
 async def api_messages(run_id: str, author: str = "", authors: str = "",
                        after: str = "", before: str = "", q: str = "",
                        role: str = "", hidden: str = "", chat: str = "",
+                       q_regex: bool = False, scene: int = 0,
                        sort: str = "seq", order: str = "asc",
                        limit: int = 100, offset: int = 0) -> dict:
     if not db.get_run(run_id):
         raise HTTPException(404, "Прогон не найден.")
     names = _author_list(authors) or ([author] if author else None)
-    return db.query_messages(run_id, authors=names, after=after or None,
-                             before=before or None, q=q or None, role=role or None,
-                             hidden=hidden or None, chat=chat or None, sort=sort,
-                             order=order, limit=limit, offset=offset)
+    try:
+        return db.query_messages(run_id, authors=names, after=after or None,
+                                 before=before or None, q=q or None, role=role or None,
+                                 hidden=hidden or None, chat=chat or None,
+                                 q_regex=q_regex, scene=scene or None,
+                                 sort=sort, order=order,
+                                 limit=limit, offset=offset)
+    except re.error as exc:
+        raise HTTPException(400, f"Некорректное регулярное выражение: {exc}")
 
 
 @app.get("/api/runs/{run_id}/authors")
@@ -557,22 +578,60 @@ def _author_list(raw: str) -> list[str] | None:
     return names or None
 
 
-def _to_parts(fragments: list[str], base_author: str, known: set[str],
-              extract: bool) -> list[dict]:
+def _sender_of(msg: dict) -> tuple[str, str]:
     """
-    Фрагменты текста → заготовки сообщений.
+    Кто на самом деле отправил сообщение: (id, ник Discord).
 
-    Роль определяется по исходному фрагменту (префикс «(Имя) - » сам по себе
-    признак прямой речи), поэтому считается до отрезания имени.
+    У эмбедов автор сообщения — бот, а настоящий игрок лежит в данных
+    слэш-команды (`interaction_metadata`, у старых сообщений `interaction`).
+    Если их нет — остаётся автор сообщения.
     """
-    parts: list[dict] = []
-    for fragment in fragments:
-        role = narrative.detect_role(fragment)
-        author, text = (narrative.extract_author(fragment, known) if extract
-                        else (None, fragment))
-        parts.append({"content": (text or fragment).strip(),
-                      "author": author or base_author, "role": role})
-    return parts
+    for key in ("interaction_metadata", "interaction"):
+        user = (msg.get(key) or {}).get("user") or {}
+        if user.get("id"):
+            return (str(user["id"]),
+                    user.get("global_name") or user.get("username") or "")
+    author = msg.get("author") or {}
+    return (str(author.get("id") or ""),
+            author.get("global_name") or author.get("username") or "")
+
+
+def _profile_for(prefs: dict, author: str | None = None,
+                 overrides: dict | None = None) -> narrative.MarkupProfile:
+    """
+    Профиль разметки: общий на прогон, поверх — личный профиль персонажа,
+    поверх — то, что пришло в запросе (галочки в диалоге).
+
+    Конвенция «что значит **» — свойство игрока, а не текста, поэтому личный
+    профиль перебивает общий.
+    """
+    data = dict(prefs.get("markup") or {})
+    if author:
+        data.update((prefs.get("author_markup") or {}).get(author) or {})
+    data.update(overrides or {})
+    return narrative.MarkupProfile.from_dict(data)
+
+
+def _request_markup(payload: dict) -> dict:
+    """Переопределения профиля, пришедшие в теле запроса (только заданные)."""
+    keys = ("strong", "em", "plain", "strip_markup")
+    return {k: payload[k] for k in keys if k in payload and payload[k] is not None}
+
+
+def _segment(text: str, *, prefs: dict, author: str, known: set[str],
+             mode: str, overrides: dict) -> list[narrative.Segment]:
+    return narrative.segment_text(
+        text, mode=mode, known=known,
+        profile=_profile_for(prefs, author, overrides))
+
+
+def _to_parts(segments: list[narrative.Segment], base_author: str,
+              extract: bool) -> list[dict]:
+    """Куски разбора → заготовки сообщений для db.split_message."""
+    return [{"content": seg.text,
+             "author": (seg.author if extract else None) or base_author,
+             "role": seg.role}
+            for seg in segments]
 
 
 @app.post("/api/messages/{msg_id}/split")
@@ -581,7 +640,8 @@ async def api_split_message(msg_id: int, payload: dict) -> dict:
     Режет сообщение по выделению на «до / выделенное / после».
 
     Пустые части отбрасываются, поэтому получается 2 или 3 сообщения; все — с
-    тем же временем и подряд в порядке повествования.
+    тем же временем и подряд в порядке повествования. Роль и имя каждой части
+    определяются разбором — как если бы она пришла отдельным сообщением.
     """
     msg = db.get_message(msg_id)
     if not msg:
@@ -590,8 +650,17 @@ async def api_split_message(msg_id: int, payload: dict) -> dict:
         msg["content"], int(payload.get("start", 0)), int(payload.get("end", 0)))
     if len(fragments) < 2:
         raise HTTPException(400, "Выделение не делит сообщение на части.")
+
+    prefs = db.get_prefs(msg["run_id"])
+    known = _known_authors(msg["run_id"])
+    overrides = _request_markup(payload)
     extract = payload.get("extract_author", True)
-    parts = _to_parts(fragments, msg["author"], _known_authors(msg["run_id"]), extract)
+    parts: list[dict] = []
+    for fragment in fragments:
+        segments = _segment(fragment, prefs=prefs, author=msg["author"], known=known,
+                            mode="lines", overrides=overrides)
+        parts.extend(_to_parts(segments, msg["author"], extract)
+                     or [{"content": fragment, "author": msg["author"], "role": ""}])
     rows = db.split_message(msg_id, parts)
     if rows is None:
         raise HTTPException(400, "Разрезать не получилось.")
@@ -600,21 +669,48 @@ async def api_split_message(msg_id: int, payload: dict) -> dict:
 
 @app.post("/api/messages/{msg_id}/split-auto")
 async def api_split_auto(msg_id: int, payload: dict) -> dict:
-    """Разрезание одного сообщения по строкам / абзацам / автоматически."""
+    """Разрезание одного сообщения по разметке / строкам / абзацам."""
     msg = db.get_message(msg_id)
     if not msg:
         raise HTTPException(404, "Сообщение не найдено.")
-    mode = (payload.get("mode") or "smart").strip()
-    known = _known_authors(msg["run_id"])
-    fragments = narrative.split_fragments(msg["content"], mode, known)
-    if len(fragments) < 2:
+    prefs = db.get_prefs(msg["run_id"])
+    segments = _segment(msg["content"], prefs=prefs, author=msg["author"],
+                        known=_known_authors(msg["run_id"]),
+                        mode=(payload.get("mode") or "smart").strip(),
+                        overrides=_request_markup(payload))
+    if len(segments) < 2:
         raise HTTPException(400, "В этом сообщении нечего разделять.")
-    parts = _to_parts(fragments, msg["author"], known,
-                      payload.get("extract_author", True))
+    parts = _to_parts(segments, msg["author"], payload.get("extract_author", True))
     rows = db.split_message(msg_id, parts)
     if rows is None:
         raise HTTPException(400, "Разрезать не получилось.")
     return {"items": rows}
+
+
+@app.post("/api/messages/{msg_id}/preview-split")
+async def api_preview_split(msg_id: int, payload: dict) -> dict:
+    """Как разберётся это сообщение при текущих настройках — без изменений в БД."""
+    msg = db.get_message(msg_id)
+    if not msg:
+        raise HTTPException(404, "Сообщение не найдено.")
+    segments = _segment(msg["content"], prefs=db.get_prefs(msg["run_id"]),
+                        author=msg["author"], known=_known_authors(msg["run_id"]),
+                        mode=(payload.get("mode") or "smart").strip(),
+                        overrides=_request_markup(payload))
+    return {"id": msg_id, "author": msg["author"], "before": msg["content"],
+            "parts": _to_parts(segments, msg["author"],
+                               payload.get("extract_author", True))}
+
+
+@app.post("/api/runs/{run_id}/preview-text")
+async def api_preview_text(run_id: str, payload: dict) -> dict:
+    """Разбор произвольного текста — площадка для подбора профиля разметки."""
+    segments = _segment(payload.get("text") or "", prefs=db.get_prefs(run_id),
+                        author=(payload.get("author") or "").strip(),
+                        known=_known_authors(run_id),
+                        mode=(payload.get("mode") or "smart").strip(),
+                        overrides=_request_markup(payload))
+    return {"parts": _to_parts(segments, (payload.get("author") or "").strip(), True)}
 
 
 @app.post("/api/runs/{run_id}/messages")
@@ -679,6 +775,8 @@ def _scope_rows(run_id: str, payload: dict) -> list[dict]:
         role=filters.get("role") or None, chat=filters.get("chat") or None,
         after=filters.get("after") or None, before=filters.get("before") or None,
         hidden=filters.get("hidden") or "all",
+        q_regex=bool(filters.get("q_regex")),
+        scene=filters.get("scene") or None,
     )
 
 
@@ -720,10 +818,11 @@ async def api_cleanup(run_id: str, payload: dict) -> dict:
     ops = [o for o in (payload.get("ops") or []) if o in narrative.CLEANUP_OPS]
     if not ops:
         raise HTTPException(400, "Не выбрана ни одна операция чистки.")
+    mentions = _mention_names(run_id)
     changes: list[dict] = []
     updates: dict[int, str] = {}
     for row in _scope_rows(run_id, payload):
-        new = narrative.cleanup_text(row["content"], ops)
+        new = narrative.cleanup_text(row["content"], ops, mentions=mentions)
         if new != row["content"]:
             updates[row["id"]] = new
             changes.append({"id": row["id"], "author": row["author"],
@@ -744,14 +843,16 @@ async def api_auto_split(run_id: str, payload: dict) -> dict:
     """
     mode = (payload.get("mode") or "smart").strip()
     extract = payload.get("extract_author", True)
-    known = _known_authors(run_id)
+    prefs, known = db.get_prefs(run_id), _known_authors(run_id)
+    overrides = _request_markup(payload)
     plan: list[tuple[int, list[dict]]] = []
     preview: list[dict] = []
     for row in _scope_rows(run_id, payload):
-        fragments = narrative.split_fragments(row["content"], mode, known)
-        if len(fragments) < 2:
+        segments = _segment(row["content"], prefs=prefs, author=row["author"],
+                            known=known, mode=mode, overrides=overrides)
+        if len(segments) < 2:
             continue
-        parts = _to_parts(fragments, row["author"], known, extract)
+        parts = _to_parts(segments, row["author"], extract)
         plan.append((row["id"], parts))
         preview.append({"id": row["id"], "author": row["author"],
                         "before": row["content"], "parts": parts})
@@ -761,16 +862,63 @@ async def api_auto_split(run_id: str, payload: dict) -> dict:
     return {"changed": db.split_many(run_id, plan, label=label)}
 
 
+@app.post("/api/runs/{run_id}/reparse")
+async def api_reparse(run_id: str, payload: dict) -> dict:
+    """
+    Повторный разбор уже разрезанных сообщений: те, что делятся дальше, режет,
+    а неделимым просто переставляет роль по текущему профилю.
+
+    Нужно после смены профиля разметки — иначе пришлось бы отменять всё до
+    разделения и начинать заново.
+    """
+    mode = (payload.get("mode") or "smart").strip()
+    extract = payload.get("extract_author", True)
+    prefs, known = db.get_prefs(run_id), _known_authors(run_id)
+    overrides = _request_markup(payload)
+    plan: list[tuple[int, list[dict]]] = []
+    roles: dict[int, str] = {}
+    preview: list[dict] = []
+    for row in _scope_rows(run_id, payload):
+        segments = _segment(row["content"], prefs=prefs, author=row["author"],
+                            known=known, mode=mode, overrides=overrides)
+        if len(segments) > 1:
+            parts = _to_parts(segments, row["author"], extract)
+            plan.append((row["id"], parts))
+            preview.append({"id": row["id"], "author": row["author"],
+                            "before": row["content"], "parts": parts})
+        elif (segments and segments[0].role != row["role"]
+              and (not row["role"] or narrative.is_informative(row["content"]))):
+            # Роль не трогаем, если в тексте не осталось признаков: у разрезанного
+            # куска разметка срезана, и «нарратив» означал бы не вывод, а незнание.
+            roles[row["id"]] = segments[0].role
+            preview.append({"id": row["id"], "author": row["author"],
+                            "before": row["content"],
+                            "parts": [{"content": segments[0].text,
+                                       "author": row["author"],
+                                       "role": segments[0].role}]})
+    if payload.get("preview"):
+        return {"changed": len(plan) + len(roles), "items": preview[:40]}
+    changed = db.split_many(run_id, plan, label=f"Повторный разбор ({len(plan)})")
+    changed += db.apply_field_updates(run_id, "role", roles,
+                                      label=f"Повторный разбор: роли ({len(roles)})")
+    return {"changed": changed}
+
+
 @app.post("/api/runs/{run_id}/detect-roles")
 async def api_detect_roles(run_id: str, payload: dict) -> dict:
     """Расставляет роли (речь / действие / нарратив / OOC) по эвристике."""
     updates: dict[int, str] = {}
     preview: list[dict] = []
     overwrite = bool(payload.get("overwrite"))
+    prefs = db.get_prefs(run_id)
+    overrides = _request_markup(payload)
     for row in _scope_rows(run_id, payload):
         if row["role"] and not overwrite:
             continue
-        role = narrative.detect_role(row["content"])
+        if row["role"] and not narrative.is_informative(row["content"]):
+            continue  # перезаписывать нечем — в тексте не осталось признаков роли
+        role = narrative.detect_role(
+            row["content"], profile=_profile_for(prefs, row["author"], overrides))
         if role != row["role"]:
             updates[row["id"]] = role
             preview.append({"id": row["id"], "author": row["author"],
@@ -779,6 +927,83 @@ async def api_detect_roles(run_id: str, payload: dict) -> dict:
         return _diff_preview(preview)
     return {"changed": db.apply_field_updates(
         run_id, "role", updates, label=f"Разметка ролей ({len(updates)})")}
+
+
+@app.post("/api/runs/{run_id}/invert-roles")
+async def api_invert_roles(run_id: str, payload: dict) -> dict:
+    """Меняет речь и действие местами — когда конвенция угадана наоборот."""
+    updates = {row["id"]: narrative.invert_role(row["role"])
+               for row in _scope_rows(run_id, payload)
+               if row["role"] in (narrative.ROLE_SPEECH, narrative.ROLE_ACTION)}
+    if payload.get("preview"):
+        return {"changed": len(updates), "items": []}
+    return {"changed": db.apply_field_updates(
+        run_id, "role", updates, label=f"Инверсия ролей ({len(updates)})")}
+
+
+@app.post("/api/runs/{run_id}/merge-runs")
+async def api_merge_runs(run_id: str, payload: dict) -> dict:
+    """
+    Склеивает подряд идущие сообщения одного персонажа: реплики с репликами,
+    действия с действиями. Разные роли не смешиваются — иначе речь утонет
+    в описании.
+    """
+    rows = _scope_rows(run_id, payload)
+    same_role = payload.get("same_role", True)
+    groups: list[list[int]] = []
+    current: list[dict] = []
+
+    def flush() -> None:
+        if len(current) > 1:
+            groups.append([r["id"] for r in current])
+        current.clear()
+
+    for row in rows:
+        if current:
+            prev = current[-1]
+            same = (row["author"] == prev["author"]
+                    and row["chat_name"] == prev["chat_name"]
+                    and not row["scene_title"]
+                    and (not same_role or row["role"] == prev["role"]))
+            if not same:
+                flush()
+        current.append(row)
+    flush()
+
+    if payload.get("preview"):
+        by_id = {r["id"]: r for r in rows}
+        items = [{"id": g[0], "author": by_id[g[0]]["author"],
+                  "before": "\n".join(by_id[i]["content"] for i in g),
+                  "after": "\n".join(by_id[i]["content"] for i in g), "hits": len(g)}
+                 for g in groups[:40]]
+        return {"changed": sum(len(g) for g in groups) - len(groups), "items": items}
+
+    merged = db.merge_groups(run_id, groups, separator=payload.get("separator", "\n"),
+                             label=f"Склейка подряд идущих ({len(groups)})")
+    return {"changed": merged}
+
+
+@app.post("/api/runs/{run_id}/rename-authors-regex")
+async def api_rename_regex(run_id: str, payload: dict) -> dict:
+    """Массовое переименование персонажей по регулярке (с группами \\1, \\2)."""
+    find, repl = payload.get("find") or "", payload.get("replace") or ""
+    if not find:
+        raise HTTPException(400, "Нечего искать.")
+    mapping: dict[str, str] = {}
+    try:
+        for entry in db.list_authors(run_id):
+            new, n = narrative.apply_replace(entry["author"], find, repl, regex=True,
+                                             case=bool(payload.get("case")))
+            if n and new.strip() and new != entry["author"]:
+                mapping[entry["author"]] = new.strip()
+    except re.error as exc:
+        raise HTTPException(400, f"Некорректное регулярное выражение: {exc}")
+    if payload.get("preview"):
+        return {"changed": len(mapping),
+                "items": [{"id": 0, "author": old, "before": old, "after": new,
+                           "hits": 1} for old, new in list(mapping.items())[:40]]}
+    return {"changed": db.rename_authors_map(
+        run_id, mapping, label=f"Переименование по маске ({len(mapping)})")}
 
 
 @app.post("/api/runs/{run_id}/messages/set")
@@ -816,6 +1041,104 @@ async def api_redo(run_id: str) -> dict:
 @app.get("/api/runs/{run_id}/history")
 async def api_history(run_id: str, limit: int = 30) -> dict:
     return db.history(run_id, limit)
+
+
+# ------------------- Настройки разбора, ники, аудит --------------------------
+
+def _mention_names(run_id: str) -> dict[str, str]:
+    """Словарь id → ник Discord: собранный при скрэппинге плюс правки вручную."""
+    prefs = db.get_prefs(run_id)
+    names = dict(prefs.get("mentions") or {})
+    # Каналы прогона известны и так — упоминание <#id> расшифровывается само.
+    for channel in (db.get_run(run_id) or {}).get("channels", []):
+        names.setdefault(str(channel.get("id")), str(channel.get("name") or ""))
+    return {k: v for k, v in names.items() if v}
+
+
+@app.get("/api/runs/{run_id}/prefs")
+async def api_get_prefs(run_id: str) -> dict:
+    if not db.get_run(run_id):
+        raise HTTPException(404, "Прогон не найден.")
+    prefs = db.get_prefs(run_id)
+    return {
+        "markup": narrative.MarkupProfile.from_dict(prefs.get("markup")).to_dict(),
+        "author_markup": prefs.get("author_markup") or {},
+        "mentions": prefs.get("mentions") or {},
+    }
+
+
+@app.patch("/api/runs/{run_id}/prefs")
+async def api_set_prefs(run_id: str, payload: dict) -> dict:
+    if not db.get_run(run_id):
+        raise HTTPException(404, "Прогон не найден.")
+    patch: dict = {}
+    if "markup" in payload:
+        patch["markup"] = narrative.MarkupProfile.from_dict(payload["markup"]).to_dict()
+    if "author_markup" in payload:
+        # Пустой профиль персонажа = вернуться к общему, поэтому не сливаем, а заменяем.
+        patch["author_markup"] = {
+            name: narrative.MarkupProfile.from_dict(data).to_dict()
+            for name, data in (payload["author_markup"] or {}).items() if data
+        }
+    if "mentions" in payload:
+        patch["mentions"] = {str(k): str(v).strip()
+                             for k, v in (payload["mentions"] or {}).items()}
+    return db.update_prefs(run_id, patch)
+
+
+@app.get("/api/runs/{run_id}/mentions")
+async def api_mentions(run_id: str) -> dict:
+    """Все упоминания, встреченные в логе: где сколько и знаем ли мы ник."""
+    known = dict(db.get_prefs(run_id).get("mentions") or {})
+    for channel in (db.get_run(run_id) or {}).get("channels", []):
+        known.setdefault(str(channel.get("id")), str(channel.get("name") or ""))
+    counts: dict[str, int] = {}
+    for row in db.iter_run_messages(run_id, include_hidden=True):
+        for mention_id in narrative.found_mentions(row["content"]):
+            counts[mention_id] = counts.get(mention_id, 0) + 1
+    items = [{"id": mid, "count": n, "name": known.get(mid, "")}
+             for mid, n in sorted(counts.items(), key=lambda kv: -kv[1])]
+    return {"items": items, "unresolved": sum(1 for i in items if not i["name"])}
+
+
+@app.get("/api/runs/{run_id}/audit")
+async def api_audit(run_id: str) -> dict:
+    """
+    Что в логе ещё стоит посмотреть: без роли, делится дальше, подряд идущие
+    одного персонажа, нерасшифрованные упоминания, остатки OOC.
+    """
+    rows = db.iter_run_messages(run_id, include_hidden=True)
+    prefs, known = db.get_prefs(run_id), _known_authors(run_id)
+    no_role = splittable = ooc = hidden = 0
+    mention_ids: set[str] = set()
+    runs_of_same = 0
+    prev: dict | None = None
+    for row in rows:
+        if not row["role"]:
+            no_role += 1
+        if row["role"] == narrative.ROLE_OOC:
+            ooc += 1
+        if row["hidden"]:
+            hidden += 1
+        mention_ids |= narrative.found_mentions(row["content"])
+        if len(_segment(row["content"], prefs=prefs, author=row["author"],
+                        known=known, mode="smart", overrides={})) > 1:
+            splittable += 1
+        if prev and prev["author"] == row["author"] and prev["role"] == row["role"] \
+                and not row["scene_title"]:
+            runs_of_same += 1
+        prev = row
+    resolved = _mention_names(run_id)
+    return {
+        "total": len(rows),
+        "no_role": no_role,
+        "splittable": splittable,
+        "mergeable": runs_of_same,
+        "ooc": ooc,
+        "hidden": hidden,
+        "scenes": len(db.list_scenes(run_id)),
+        "unresolved_mentions": sum(1 for m in mention_ids if m not in resolved),
+    }
 
 
 def _export_doc(run_id: str, fmt: str) -> tuple[str, str, str]:

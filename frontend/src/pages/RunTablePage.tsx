@@ -11,10 +11,14 @@ import { useToast } from "../ui/toast";
 import ContextMenu, { type MenuItem, type MenuPosition } from "../ui/ContextMenu";
 import { ConfirmModal, PromptModal } from "../ui/Modal";
 import CharactersPanel from "../components/CharactersPanel";
+import ScenesNav from "../components/ScenesNav";
 import StoryPane from "../components/StoryPane";
-import ToolsModal from "../components/ToolsModal";
+import ToolsModal, { type Tab as ToolsTab } from "../components/ToolsModal";
 import UploadModal from "../components/UploadModal";
-import { ROLE_LABELS, type ExportFormat, type Message, type Role } from "../types";
+import {
+  ROLE_LABELS,
+  type Audit, type ExportFormat, type Message, type Role, type Scene,
+} from "../types";
 
 const PAGE = 200;
 
@@ -35,11 +39,13 @@ export default function RunTablePage() {
   // --- Фильтры и вид ---
   const [activeAuthors, setActiveAuthors] = useState<Set<string>>(new Set());
   const [q, setQ] = useState("");
+  const [qRegex, setQRegex] = useState(false);
   const [after, setAfter] = useState("");
   const [before, setBefore] = useState("");
   const [role, setRole] = useState("");
   const [chat, setChat] = useState("");
   const [showHidden, setShowHidden] = useState(false);
+  const [sceneFilter, setSceneFilter] = useState(0); // id сообщения — начала сцены
   const [sort, setSort] = useState("seq");
   const [order, setOrder] = useState<"asc" | "desc">("asc");
   const [charsOpen, setCharsOpen] = useState(true);
@@ -49,11 +55,14 @@ export default function RunTablePage() {
   // --- Выделение и фокус ---
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [focusId, setFocusId] = useState<number | null>(null);
+  // Прыжок к сообщению: строки может ещё не быть в DOM при бесконечной прокрутке.
+  const [pendingJump, setPendingJump] = useState<number | null>(null);
+  const [flashId, setFlashId] = useState<number | null>(null);
 
   // --- Оверлеи ---
   const [menu, setMenu] = useState<{ at: MenuPosition; msg: Message; sel: Offsets | null } | null>(null);
   const [dialog, setDialog] = useState<Dialog | null>(null);
-  const [toolsOpen, setToolsOpen] = useState(false);
+  const [tools, setTools] = useState<ToolsTab | null>(null);
   const [uploadOpen, setUploadOpen] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
 
@@ -61,11 +70,15 @@ export default function RunTablePage() {
   const authorsQ = useQuery({ queryKey: ["authors", runId], queryFn: () => api.getAuthors(runId) });
   const chatsQ = useQuery({ queryKey: ["chats", runId], queryFn: () => api.getChats(runId) });
   const historyQ = useQuery({ queryKey: ["history", runId], queryFn: () => api.getHistory(runId) });
+  const scenesQ = useQuery({ queryKey: ["scenes", runId], queryFn: () => api.getScenes(runId) });
+  const auditQ = useQuery({ queryKey: ["audit", runId], queryFn: () => api.getAudit(runId) });
+  const prefsQ = useQuery({ queryKey: ["prefs", runId], queryFn: () => api.getPrefs(runId) });
+  const nicks = prefsQ.data?.mentions ?? {};
 
   const filters = useMemo(() => ({
     authors: [...activeAuthors], q, after, before, role, chat,
-    hidden: showHidden ? "all" : "",
-  }), [activeAuthors, q, after, before, role, chat, showHidden]);
+    hidden: showHidden ? "all" : "", q_regex: qRegex, scene: sceneFilter,
+  }), [activeAuthors, q, after, before, role, chat, showHidden, qRegex, sceneFilter]);
 
   const msgQ = useInfiniteQuery({
     queryKey: ["messages", runId, filters, sort, order],
@@ -87,6 +100,9 @@ export default function RunTablePage() {
     qc.invalidateQueries({ queryKey: ["chats", runId] });
     qc.invalidateQueries({ queryKey: ["history", runId] });
     qc.invalidateQueries({ queryKey: ["document", runId] });
+    qc.invalidateQueries({ queryKey: ["scenes", runId] });
+    qc.invalidateQueries({ queryKey: ["audit", runId] });
+    qc.invalidateQueries({ queryKey: ["mentions", runId] });
     qc.invalidateQueries({ queryKey: ["run", runId] });
   }, [qc, runId]);
 
@@ -184,8 +200,57 @@ export default function RunTablePage() {
 
   function resetFilters() {
     setActiveAuthors(new Set());
-    setQ(""); setAfter(""); setBefore(""); setRole(""); setChat(""); setShowHidden(false);
+    setQ(""); setQRegex(false); setAfter(""); setBefore("");
+    setRole(""); setChat(""); setShowHidden(false); setSceneFilter(0);
   }
+
+  const jumpTo = useCallback((messageId: number) => setPendingJump(messageId), []);
+
+  /**
+   * Показать сообщение в общем потоке: снимаем фильтры (иначе соседей не видно)
+   * и прыгаем к строке, подсветив её.
+   */
+  const showInContext = useCallback((messageId: number) => {
+    resetFilters();
+    setPendingJump(messageId);
+  }, []);
+
+  // Догружаем страницы, пока нужная строка не окажется в DOM.
+  useEffect(() => {
+    if (pendingJump === null) return;
+    const el = document.getElementById(`msg-${pendingJump}`);
+    if (el) {
+      el.scrollIntoView({ block: "center", behavior: "smooth" });
+      setFocusId(pendingJump);
+      setFlashId(pendingJump);
+      setPendingJump(null);
+      return;
+    }
+    if (msgQ.hasNextPage) {
+      if (!msgQ.isFetchingNextPage) msgQ.fetchNextPage();
+    } else if (!msgQ.isFetching) {
+      setPendingJump(null);
+      toast("Сообщение не попадает под текущие фильтры", "info");
+    }
+  }, [pendingJump, items, msgQ.hasNextPage, msgQ.isFetchingNextPage, msgQ.isFetching,
+      msgQ.fetchNextPage, toast]);
+
+  useEffect(() => {
+    if (flashId === null) return;
+    const t = setTimeout(() => setFlashId(null), 1800);
+    return () => clearTimeout(t);
+  }, [flashId]);
+
+  // Сцену могли убрать (в том числе отменой) — фильтр по ней иначе просто
+  // перестал бы что-либо ограничивать, и это выглядело бы как поломка.
+  useEffect(() => {
+    if (!sceneFilter || !scenesQ.data) return;
+    if (!scenesQ.data.some((sc) => sc.id === sceneFilter)) setSceneFilter(0);
+  }, [sceneFilter, scenesQ.data]);
+
+  const setRoleOf = useCallback((id: number, value: Role) => {
+    call(() => api.updateMessage(id, { role: value }));
+  }, [call]);
 
   // --- Горячие клавиши ---
   useEffect(() => {
@@ -203,7 +268,7 @@ export default function RunTablePage() {
       if (mod && e.key.toLowerCase() === "f") {
         e.preventDefault(); searchRef.current?.focus(); searchRef.current?.select(); return;
       }
-      if (mod && e.key.toLowerCase() === "h") { e.preventDefault(); setToolsOpen(true); return; }
+      if (mod && e.key.toLowerCase() === "h") { e.preventDefault(); setTools("split"); return; }
       if (typing) return;
 
       const index = items.findIndex((m) => m.id === focusId);
@@ -214,6 +279,20 @@ export default function RunTablePage() {
           document.getElementById(`msg-${next.id}`)?.scrollIntoView({ block: "nearest" });
         }
       };
+      // 1-4 — роль строки под фокусом (или всех выделенных): быстрая правка,
+      // когда автоопределение промахнулось на паре реплик.
+      const roleKeys: Role[] = ["speech", "action", "narration", "ooc"];
+      if (/^[1-4]$/.test(e.key)) {
+        const value = roleKeys[Number(e.key) - 1];
+        if (selected.size > 0) {
+          e.preventDefault();
+          call(() => api.bulkSet(runId, [...selected], { role: value }), "Роль проставлена");
+          return;
+        }
+        if (focusId !== null) { e.preventDefault(); setRoleOf(focusId, value); return; }
+      }
+      if (e.key === "0" && focusId !== null) { e.preventDefault(); setRoleOf(focusId, ""); return; }
+
       if (e.key === "j" || e.key === "ArrowDown") { e.preventDefault(); move(index < 0 ? 0 : 1); }
       else if (e.key === "k" || e.key === "ArrowUp") { e.preventDefault(); move(index < 0 ? 0 : -1); }
       else if (e.key === " " && focusId !== null) { e.preventDefault(); toggleRow(focusId); }
@@ -221,7 +300,19 @@ export default function RunTablePage() {
     }
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [items, focusId, undo, redo]);
+  }, [items, focusId, selected, undo, redo, call, runId, setRoleOf]);
+
+  const filtersActive = activeAuthors.size > 0 || !!q || !!role || !!chat
+    || !!after || !!before || sceneFilter > 0;
+
+  /** Сцена, в которую попадает сообщение: последняя начавшаяся не позже него. */
+  const sceneOf = useCallback((m: Message): Scene | undefined => {
+    let found: Scene | undefined;
+    for (const s of scenesQ.data ?? []) {
+      if (s.seq <= m.seq) found = s;
+    }
+    return found;
+  }, [scenesQ.data]);
 
   // --- Контекстное меню ---
   const menuItems = useMemo<MenuItem[]>(() => {
@@ -241,12 +332,31 @@ export default function RunTablePage() {
       {
         label: "Разделить автоматически", icon: "⑂",
         disabled: !msg.content.includes("\n"),
-        onClick: () => call(() => api.splitAuto(msg.id, "smart"), "Разделено"),
+        onClick: () => call(() => api.splitAuto(msg.id, { mode: "smart" }), "Разделено"),
       },
       {
         label: "Разделить по строкам", icon: "≡",
         disabled: !msg.content.includes("\n"),
-        onClick: () => call(() => api.splitAuto(msg.id, "lines"), "Разделено"),
+        onClick: () => call(() => api.splitAuto(msg.id, { mode: "lines" }), "Разделено"),
+      },
+      {
+        label: "Разбор с настройками…", icon: "⚙",
+        onClick: () => setTools("split"),
+      },
+      { sep: true },
+      {
+        label: "Показать в контексте", icon: "🔎",
+        disabled: !filtersActive,
+        hint: filtersActive ? undefined : "фильтров нет",
+        onClick: () => showInContext(msg.id),
+      },
+      {
+        label: sceneFilter === sceneOf(msg)?.id
+          ? "Снять фильтр по сцене"
+          : `Только сцена «${short(sceneOf(msg)?.title ?? "", 20)}»`,
+        icon: "🎞", disabled: !sceneOf(msg),
+        onClick: () => setSceneFilter(
+          sceneFilter === sceneOf(msg)?.id ? 0 : (sceneOf(msg)?.id ?? 0)),
       },
       { sep: true },
       {
@@ -335,7 +445,8 @@ export default function RunTablePage() {
         }),
       },
     ];
-  }, [menu, items, selected, call, runId, cutSelection, insertNear, mergeSelected, mergeWith]);
+  }, [menu, items, selected, call, runId, cutSelection, insertNear, mergeSelected,
+      mergeWith, filtersActive, sceneFilter, sceneOf, showInContext]);
 
   const runTitle = runQ.data?.title || runId.slice(0, 8);
   const params = runQ.data?.params as { output_format?: string } | undefined;
@@ -361,9 +472,10 @@ export default function RunTablePage() {
                   title={historyQ.data?.redo_label ? `Повторить: ${historyQ.data.redo_label} (Ctrl+Shift+Z)` : "Повторять нечего"}>
             ↷
           </button>
-          <button className="btn sm" onClick={() => setToolsOpen(true)} title="Ctrl+H">
+          <button className="btn sm" onClick={() => setTools("split")} title="Ctrl+H">
             🛠 Инструменты
           </button>
+          <AuditChips audit={auditQ.data} onOpen={setTools} />
           <button className={`btn sm ${storyOpen ? "primary" : ""}`}
                   onClick={() => setStoryOpen((v) => !v)}>📖 Предпросмотр</button>
           <ExportButtons runId={runId} />
@@ -375,8 +487,14 @@ export default function RunTablePage() {
       <div className="card">
         <div className="filters">
           <label className="field">Поиск по тексту <span className="hint">Ctrl+F</span>
-            <input ref={searchRef} className="input" value={q} placeholder="подстрока…"
-                   onChange={(e) => setQ(e.target.value)} />
+            <span className="input-row">
+              <input ref={searchRef} className="input" value={q}
+                     placeholder={qRegex ? "регулярка…" : "подстрока…"}
+                     onChange={(e) => setQ(e.target.value)} />
+              <button className={`btn sm ${qRegex ? "primary" : "ghost"}`}
+                      title="Искать регулярным выражением"
+                      onClick={() => setQRegex((v) => !v)}>.*</button>
+            </span>
           </label>
           <label className="field">Роль
             <select className="input" value={role} onChange={(e) => setRole(e.target.value)}>
@@ -413,6 +531,15 @@ export default function RunTablePage() {
           <button className={`btn sm ${charsOpen ? "" : "ghost"}`}
                   onClick={() => setCharsOpen((v) => !v)}>👥 Персонажи</button>
         </div>
+
+        {sceneFilter > 0 && (
+          <div className="toolbar" style={{ marginTop: 10 }}>
+            <span className="muted small">Сцена:</span>
+            <button className="badge run chip" onClick={() => setSceneFilter(0)}>
+              🎞 {scenesQ.data?.find((sc) => sc.id === sceneFilter)?.title ?? sceneFilter} ✕
+            </button>
+          </div>
+        )}
 
         {activeAuthors.size > 0 && (
           <div className="toolbar" style={{ marginTop: 10 }}>
@@ -459,6 +586,17 @@ export default function RunTablePage() {
       {/* --- Рабочая область --- */}
       <div className={`workbench${charsOpen ? "" : " no-chars"}${storyOpen ? " with-story" : ""}`}>
         {charsOpen && (
+          <div className="stack">
+            <ScenesNav scenes={scenesQ.data ?? []} currentId={focusId} onJump={jumpTo}
+              activeScene={sceneFilter}
+              onFilter={(sc) => setSceneFilter(sc ? sc.id : 0)}
+              onRename={(sc: Scene) => setDialog({
+                kind: "prompt", title: "Заголовок сцены", label: "Новое название",
+                initial: sc.title, confirm: "Сохранить",
+                run: (v) => call(() => api.updateMessage(sc.id, { scene_title: v }), "Сцена переименована"),
+              })}
+              onClear={(sc: Scene) => call(
+                () => api.updateMessage(sc.id, { scene_title: "" }), "Сцена снята")} />
           <CharactersPanel
             authors={authorsQ.data ?? []}
             active={activeAuthors}
@@ -482,6 +620,7 @@ export default function RunTablePage() {
               run: () => names.forEach((n) => call(() => api.bulkDelete(runId, { author: n }), "Удалено")),
             })}
           />
+          </div>
         )}
 
         <div className="table-wrap">
@@ -494,6 +633,8 @@ export default function RunTablePage() {
                 <th onClick={() => setSortCol("seq")} title="Порядок повествования">#{arrow("seq")}</th>
                 <th onClick={() => setSortCol("chat")}>Чат{arrow("chat")}</th>
                 <th onClick={() => setSortCol("ts")}>Дата-время{arrow("ts")}</th>
+                <th onClick={() => setSortCol("sender")}
+                    title="Кто отправил сообщение в Discord">Отправитель{arrow("sender")}</th>
                 <th onClick={() => setSortCol("author")}>Автор{arrow("author")}</th>
                 <th>Сообщение</th>
                 <th></th>
@@ -504,6 +645,7 @@ export default function RunTablePage() {
                 <Row key={m.id} m={m} index={i}
                      daySeparator={dayChanged(items[i - 1], m) && sort !== "author"}
                      selected={selected.has(m.id)} focused={focusId === m.id}
+                     flash={flashId === m.id} nicks={nicks}
                      onToggle={() => toggleRow(m.id)}
                      onFocus={() => setFocusId(m.id)}
                      onSave={(patch) => call(() => api.updateMessage(m.id, patch))}
@@ -511,7 +653,7 @@ export default function RunTablePage() {
                      onMenu={(at, sel) => setMenu({ at, msg: m, sel })} />
               ))}
               {items.length === 0 && !msgQ.isLoading && (
-                <tr><td colSpan={7} className="empty">Ничего не найдено под текущими фильтрами.</td></tr>
+                <tr><td colSpan={8} className="empty">Ничего не найдено под текущими фильтрами.</td></tr>
               )}
             </tbody>
           </table>
@@ -530,9 +672,11 @@ export default function RunTablePage() {
       </div>
 
       {menu && <ContextMenu at={menu.at} items={menuItems} onClose={() => setMenu(null)} />}
-      {toolsOpen && (
+      {tools && (
         <ToolsModal runId={runId} scope={scope} selectedCount={selected.size}
-                    onDone={(msg) => toast(msg, "ok")} onClose={() => setToolsOpen(false)} />
+                    authors={authorsQ.data ?? []} initialTab={tools}
+                    onDone={(msg) => { toast(msg, "ok"); invalidate(); }}
+                    onClose={() => setTools(null)} />
       )}
       {uploadOpen && <UploadModal runId={runId} defaultFormat={defaultFormat}
                                   onClose={() => setUploadOpen(false)} />}
@@ -550,13 +694,16 @@ export default function RunTablePage() {
 }
 
 // ---- Строка таблицы с инлайн-правкой, ролью и разделителями ----
-function Row({ m, index, daySeparator, selected, focused, onToggle, onFocus, onSave,
-               onInsertAfter, onMenu }: {
+function Row({ m, index, daySeparator, selected, focused, flash, nicks, onToggle,
+               onFocus, onSave, onInsertAfter, onMenu }: {
   m: Message;
   index: number;
   daySeparator: boolean;
   selected: boolean;
   focused: boolean;
+  flash: boolean;
+  /** id Discord → ник: подставляем, когда у старого прогона ник не сохранён. */
+  nicks: Record<string, string>;
   onToggle: () => void;
   onFocus: () => void;
   onSave: (patch: { author?: string; content?: string }) => void;
@@ -566,22 +713,25 @@ function Row({ m, index, daySeparator, selected, focused, onToggle, onFocus, onS
   const [editAuthor, setEditAuthor] = useState<string | null>(null);
   const [editContent, setEditContent] = useState<string | null>(null);
   const dt = useMemo(() => new Date(m.ts), [m.ts]);
+  const senderId = m.sender_id || m.author_id;
+  const senderNick = m.sender || nicks[senderId] || "";
 
   const classes = [
     selected ? "row-selected" : "",
     focused ? "row-focused" : "",
     m.hidden ? "row-hidden" : "",
+    flash ? "row-flash" : "",
     m.role ? `role-${m.role}` : "",
   ].filter(Boolean).join(" ");
 
   return (
     <>
       {daySeparator && (
-        <tr className="day-row"><td colSpan={7}>{dt.toLocaleDateString()}</td></tr>
+        <tr className="day-row"><td colSpan={8}>{dt.toLocaleDateString()}</td></tr>
       )}
       {m.scene_title && (
         <tr className="scene-row">
-          <td colSpan={7}><span className="scene-mark">🎬</span> {m.scene_title}</td>
+          <td colSpan={8}><span className="scene-mark">🎬</span> {m.scene_title}</td>
         </tr>
       )}
       <tr id={`msg-${m.id}`} className={classes} onClick={onFocus}>
@@ -591,6 +741,12 @@ function Row({ m, index, daySeparator, selected, focused, onToggle, onFocus, onS
         <td className="seq faint">{index + 1}</td>
         <td className="chat">{m.chat_name}</td>
         <td className="ts">{dt.toLocaleString()}</td>
+        <td className="sender" title={senderId ? `ID ${senderId}` : "отправитель неизвестен"}>
+          {senderNick
+            ? <span className="sender-nick">{senderNick}</span>
+            : <span className="faint mono">{senderId || "—"}</span>}
+          {senderId && <span className="sender-id mono">{senderId}</span>}
+        </td>
         <td className="author" onDoubleClick={() => setEditAuthor(m.author)}>
           {editAuthor === null ? (
             <>
@@ -666,6 +822,36 @@ function ExportButtons({ runId }: { runId: string }) {
       <span className="muted small">Экспорт:</span>
       {fmts.map(({ f, label, title }) => (
         <a key={f} className="btn sm" href={api.exportUrl(runId, f)} title={title}>{label}</a>
+      ))}
+    </span>
+  );
+}
+
+// ---- «Что стоит проверить»: подсказки по состоянию лога ----
+function AuditChips({ audit, onOpen }: {
+  audit: Audit | undefined;
+  onOpen: (tab: ToolsTab) => void;
+}) {
+  if (!audit) return null;
+  const chips: { key: ToolsTab; n: number; label: string; title: string }[] = ([
+    { key: "split", n: audit.splittable, label: "делится",
+      title: "Сообщений, которые разбор ещё может разрезать" },
+    { key: "merge", n: audit.mergeable, label: "склеить",
+      title: "Подряд идущих сообщений одного персонажа с одной ролью" },
+    { key: "roles", n: audit.no_role, label: "без роли",
+      title: "Сообщений без проставленной роли" },
+    { key: "mentions", n: audit.unresolved_mentions, label: "@?",
+      title: "Упоминаний, для которых не задан ник Discord" },
+  ] as { key: ToolsTab; n: number; label: string; title: string }[]).filter((c) => c.n > 0);
+
+  if (chips.length === 0) {
+    return <span className="badge ok" title="Разбирать и склеивать больше нечего">✓ разобрано</span>;
+  }
+  return (
+    <span className="row" title="Что в логе ещё стоит посмотреть">
+      {chips.map((c) => (
+        <button key={c.key} className="badge warn chip" title={c.title}
+                onClick={() => onOpen(c.key)}>{c.n} {c.label}</button>
       ))}
     </span>
   );

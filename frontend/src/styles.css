@@ -176,6 +176,18 @@ table.log-table { width: 100%; border-collapse: collapse; font-size: 13px; }
   color: var(--text); font-weight: 650; border-top: 1px solid var(--accent); padding: 7px 10px; }
 .scene-mark { margin-right: 4px; }
 
+/* Колонка отправителя: ник крупно, id мелко под ним */
+.log-table td.sender { white-space: nowrap; max-width: 150px; overflow: hidden; }
+.sender-nick { display: block; font-size: 12.5px; }
+.sender-id { display: block; font-size: 10px; color: var(--faint); }
+
+/* Подсветка строки после перехода «показать в контексте» */
+.row-flash td { animation: flash 1.8s ease-out; }
+@keyframes flash {
+  0%, 30% { background: rgba(245, 166, 35, 0.28); }
+  100% { background: transparent; }
+}
+
 .row-add { visibility: hidden; }
 .log-table tr:hover .row-add { visibility: visible; }
 
@@ -220,6 +232,27 @@ main:has(.workbench) { max-width: 1600px; }
 .chars-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
   margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border-soft); }
 .chars-tip { margin: 10px 0 0; padding-top: 10px; border-top: 1px solid var(--border-soft); }
+
+/* ---------- Оглавление сцен ---------- */
+.scenes { padding: 12px; }
+.scenes-list { list-style: none; margin: 0; padding: 0; max-height: 26vh; overflow-y: auto; }
+.scenes-item { display: flex; align-items: center; gap: 4px; border-radius: var(--radius-sm); }
+.scenes-item:hover { background: var(--bg-elev2); }
+.scenes-item.on { background: rgba(91, 140, 255, 0.16); box-shadow: inset 2px 0 0 var(--accent); }
+.scenes-link {
+  flex: 1; min-width: 0; text-align: left; background: none; border: none;
+  color: var(--text); font: inherit; font-size: 13px; padding: 5px 6px;
+  cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.scenes-num { color: var(--faint); font-variant-numeric: tabular-nums; }
+.scenes-actions { display: flex; flex: none; opacity: 0.35; transition: opacity 0.12s; }
+.scenes-item:hover .scenes-actions, .scenes-item.filtered .scenes-actions { opacity: 1; }
+.scenes-item.filtered { background: rgba(245, 166, 35, 0.14); }
+
+/* ---------- Профиль разметки ---------- */
+.markup-row { display: flex; align-items: center; gap: 5px; margin-bottom: 6px; flex-wrap: wrap; }
+.markup-label { flex: 0 0 150px; font-size: 12px; color: var(--muted); }
+@media (max-width: 560px) { .markup-label { flex-basis: 100%; } }
 
 /* ---------- Панель предпросмотра ---------- */
 .story { padding: 12px; position: sticky; top: 66px; }

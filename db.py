@@ -27,9 +27,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 
@@ -45,7 +47,7 @@ HISTORY_LIMIT = 100
 # Все колонки сообщения — снимок для журнала отмены должен быть полным.
 _MSG_COLS = ("id", "run_id", "chat_id", "chat_name", "ts", "author", "author_id",
              "content", "kind", "discord_msg_id", "seq", "role", "hidden",
-             "scene_title", "note")
+             "scene_title", "note", "sender", "sender_id")
 
 _lock = Lock()
 _conn: sqlite3.Connection | None = None
@@ -64,9 +66,22 @@ def _connect() -> sqlite3.Connection:
         conn.execute("PRAGMA foreign_keys=ON")
         # Регистрозависимость LIKE в SQLite ASCII-only; для кириллицы даём свой lower.
         conn.create_function("lower_u", 1, lambda s: s.lower() if s else s)
+        conn.create_function("regexp", 2, _regexp)
         _init_schema(conn)
         _conn = conn
     return _conn
+
+
+@lru_cache(maxsize=64)
+def _compiled(pattern: str) -> re.Pattern:
+    return re.compile(pattern, re.IGNORECASE | re.DOTALL)
+
+
+def _regexp(pattern: str, value: str | None) -> int:
+    """Оператор REGEXP для SQLite — поиск по регулярке в таблице-логе."""
+    if not value:
+        return 0
+    return 1 if _compiled(pattern).search(value) else 0
 
 
 def _init_schema(conn: sqlite3.Connection) -> None:
@@ -79,7 +94,8 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             channels    TEXT,             -- JSON: [{"id":..., "name":...}]
             params      TEXT,             -- JSON параметров скрэппинга
             status      TEXT DEFAULT 'running',   -- running|done|stopped|error
-            title       TEXT
+            title       TEXT,
+            prefs       TEXT              -- JSON: профили разметки, словарь упоминаний
         );
         CREATE TABLE IF NOT EXISTS messages (
             id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -114,6 +130,9 @@ def _init_schema(conn: sqlite3.Connection) -> None:
 
 def _migrate(conn: sqlite3.Connection) -> None:
     """Досоздаёт колонки повествования в БД, созданной предыдущими версиями."""
+    if "prefs" not in {r["name"] for r in conn.execute("PRAGMA table_info(runs)")}:
+        conn.execute("ALTER TABLE runs ADD COLUMN prefs TEXT")
+
     have = {r["name"] for r in conn.execute("PRAGMA table_info(messages)")}
     added = {
         "seq": "ALTER TABLE messages ADD COLUMN seq REAL",
@@ -121,6 +140,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
         "hidden": "ALTER TABLE messages ADD COLUMN hidden INTEGER DEFAULT 0",
         "scene_title": "ALTER TABLE messages ADD COLUMN scene_title TEXT DEFAULT ''",
         "note": "ALTER TABLE messages ADD COLUMN note TEXT DEFAULT ''",
+        # Кто отправил сообщение в Discord — в отличие от author (имя персонажа).
+        "sender": "ALTER TABLE messages ADD COLUMN sender TEXT DEFAULT ''",
+        "sender_id": "ALTER TABLE messages ADD COLUMN sender_id TEXT DEFAULT ''",
     }
     for column, sql in added.items():
         if column not in have:
@@ -207,8 +229,41 @@ def _run_dict(r: sqlite3.Row) -> dict:
         "params": json.loads(r["params"] or "{}"),
         "status": r["status"],
         "title": r["title"],
+        "prefs": json.loads(r["prefs"] or "{}"),
         "message_count": r["message_count"] if "message_count" in r.keys() else None,
     }
+
+
+# --------------------- Настройки прогона (профили, ники) ---------------------
+
+def get_prefs(run_id: str) -> dict:
+    """
+    Настройки разбора прогона: профиль разметки, переопределения по персонажам,
+    словарь упоминаний. Живут отдельно от params (там — параметры скрэппинга).
+    """
+    with _lock:
+        conn = _connect()
+        row = conn.execute("SELECT prefs FROM runs WHERE id=?", (run_id,)).fetchone()
+    return json.loads(row["prefs"] or "{}") if row else {}
+
+
+def update_prefs(run_id: str, patch: dict) -> dict:
+    """Сливает patch с текущими настройками (на один уровень вглубь)."""
+    with _lock:
+        conn = _connect()
+        row = conn.execute("SELECT prefs FROM runs WHERE id=?", (run_id,)).fetchone()
+        if row is None:
+            return {}
+        prefs = json.loads(row["prefs"] or "{}")
+        for key, value in (patch or {}).items():
+            if isinstance(value, dict) and isinstance(prefs.get(key), dict):
+                prefs[key] = {**prefs[key], **value}
+            else:
+                prefs[key] = value
+        conn.execute("UPDATE runs SET prefs=? WHERE id=?",
+                     (json.dumps(prefs, ensure_ascii=False), run_id))
+        conn.commit()
+    return prefs
 
 
 # ------------------------- Порядок повествования (seq) -----------------------
@@ -410,18 +465,19 @@ def history(run_id: str, limit: int = 30) -> dict:
 
 def add_message(run_id: str, *, chat_id: str, chat_name: str, created_at: datetime,
                 author: str, author_id: str, content: str, kind: str,
-                discord_msg_id: str = "", role: str = "") -> int:
+                discord_msg_id: str = "", role: str = "",
+                sender: str = "", sender_id: str = "") -> int:
     """Дописывает сообщение в конец прогона (используется скрэппингом)."""
     with _lock:
         conn = _connect()
         cur = conn.execute(
             "INSERT INTO messages "
             "(run_id, chat_id, chat_name, ts, author, author_id, content, kind, "
-            " discord_msg_id, seq, role, hidden, scene_title, note) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,0,'','')",
+            " discord_msg_id, seq, role, hidden, scene_title, note, sender, sender_id) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,0,'','',?,?)",
             (run_id, str(chat_id), chat_name, _utc_iso(created_at), author.strip(),
              str(author_id or ""), content.strip(), kind, str(discord_msg_id or ""),
-             _next_seq(conn, run_id), role),
+             _next_seq(conn, run_id), role, sender.strip(), str(sender_id or "")),
         )
         conn.commit()
         return int(cur.lastrowid)
@@ -437,23 +493,50 @@ def _insert_row(conn: sqlite3.Connection, base: sqlite3.Row | dict, *, seq: floa
     cur = conn.execute(
         "INSERT INTO messages "
         "(run_id, chat_id, chat_name, ts, author, author_id, content, kind, "
-        " discord_msg_id, seq, role, hidden, scene_title, note) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,0,?,'')",
+        " discord_msg_id, seq, role, hidden, scene_title, note, sender, sender_id) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,0,?,'',?,?)",
         (base["run_id"], base["chat_id"], base["chat_name"], base["ts"],
          (author or "").strip(), base["author_id"], content, base["kind"],
-         base["discord_msg_id"], seq, role, scene_title),
+         base["discord_msg_id"], seq, role, scene_title,
+         base["sender"], base["sender_id"]),
     )
     return int(cur.lastrowid)
 
 
 # ------------------------------- Выборка -------------------------------------
 
+def scene_range(conn: sqlite3.Connection, run_id: str,
+                scene_id: int) -> tuple[float, float | None] | None:
+    """
+    Границы сцены по seq: от помеченного сообщения до начала следующей сцены.
+
+    Сценой считаются все сообщения после её начала и до начала другой сцены,
+    поэтому верхняя граница — seq ближайшей следующей пометки (или её нет).
+    """
+    row = conn.execute("SELECT seq FROM messages WHERE id=? AND run_id=?",
+                       (int(scene_id), run_id)).fetchone()
+    if row is None:
+        return None
+    start = float(row["seq"])
+    nxt = conn.execute(
+        "SELECT MIN(seq) AS s FROM messages WHERE run_id=? AND seq>? "
+        "AND COALESCE(scene_title,'') <> ''", (run_id, start)).fetchone()
+    return (start, float(nxt["s"]) if nxt and nxt["s"] is not None else None)
+
+
 def _filter_sql(authors: list[str] | None, after: str | None, before: str | None,
                 q: str | None, role: str | None, hidden: str | None,
-                chat: str | None) -> tuple[str, list]:
+                chat: str | None, q_regex: bool = False,
+                bounds: tuple[float, float | None] | None = None) -> tuple[str, list]:
     """Строит WHERE-хвост и параметры из фильтров таблицы-лога."""
     where = ["run_id = ?"]
     args: list = []  # run_id подставляется вызывающим первым
+    if bounds:
+        where.append("seq >= ?")
+        args.append(bounds[0])
+        if bounds[1] is not None:
+            where.append("seq < ?")
+            args.append(bounds[1])
     if authors:
         where.append(f"author IN ({','.join('?' * len(authors))})")
         args.extend(authors)
@@ -466,7 +549,11 @@ def _filter_sql(authors: list[str] | None, after: str | None, before: str | None
     if before:
         where.append("ts < ?")
         args.append(_utc_iso(datetime.fromisoformat(before)))
-    if q:
+    if q and q_regex:
+        _compiled(q)  # проверяем регулярку здесь, чтобы ошибка была понятной
+        where.append("content REGEXP ?")
+        args.append(q)
+    elif q:
         where.append("lower_u(content) LIKE lower_u(?)")
         args.append(f"%{q}%")
     if role:
@@ -480,21 +567,24 @@ def _filter_sql(authors: list[str] | None, after: str | None, before: str | None
 
 
 _SORT_COLUMNS = {"seq": "seq", "ts": "ts", "author": "author",
-                 "chat": "chat_name", "id": "id"}
+                 "chat": "chat_name", "sender": "sender", "id": "id"}
 
 
 def query_messages(run_id: str, *, authors: list[str] | None = None,
                    after: str | None = None, before: str | None = None,
                    q: str | None = None, role: str | None = None,
                    hidden: str | None = None, chat: str | None = None,
+                   q_regex: bool = False, scene: int | None = None,
                    sort: str = "seq", order: str = "asc",
                    limit: int = 100, offset: int = 0) -> dict:
     """Отфильтрованная страница сообщений + общее число под фильтром."""
     col = _SORT_COLUMNS.get(sort, "seq")
     direction = "DESC" if str(order).lower() == "desc" else "ASC"
-    tail, args = _filter_sql(authors, after, before, q, role, hidden, chat)
     with _lock:
         conn = _connect()
+        bounds = scene_range(conn, run_id, scene) if scene else None
+        tail, args = _filter_sql(authors, after, before, q, role, hidden, chat,
+                                 q_regex, bounds)
         total = conn.execute(
             f"SELECT COUNT(*) FROM messages WHERE {tail}", [run_id, *args]
         ).fetchone()[0]
@@ -581,6 +671,8 @@ def _msg_dict(r: sqlite3.Row) -> dict:
         "hidden": bool(r["hidden"]),
         "scene_title": r["scene_title"] or "",
         "note": r["note"] or "",
+        "sender": r["sender"] or "",
+        "sender_id": r["sender_id"] or "",
     }
 
 
@@ -846,6 +938,61 @@ def merge_messages(run_id: str, ids: list[int], *, separator: str = "\n") -> dic
         return _msg_dict(_run_of(conn, int(keeper["id"])))
 
 
+def merge_groups(run_id: str, groups: list[list[int]], *, separator: str = "\n",
+                 label: str) -> int:
+    """
+    Склеивает сразу несколько групп сообщений — одной записью в журнале отмены.
+
+    Используется склейкой подряд идущих реплик (или действий) одного персонажа:
+    откатывать такую операцию по одной группе было бы мучением.
+    """
+    groups = [[int(i) for i in g] for g in groups if len(g) > 1]
+    if not groups:
+        return 0
+    touched_ids = [i for g in groups for i in g]
+    with _lock:
+        conn = _connect()
+        with _journal(conn, run_id, label, touched_ids):
+            for ids in groups:
+                placeholders = ",".join("?" * len(ids))
+                rows = conn.execute(
+                    f"SELECT * FROM messages WHERE run_id=? AND id IN ({placeholders}) "
+                    "ORDER BY seq, id", [run_id, *ids]).fetchall()
+                if len(rows) < 2:
+                    continue
+                merged = separator.join((r["content"] or "").strip() for r in rows
+                                        if (r["content"] or "").strip())
+                conn.execute("UPDATE messages SET content=? WHERE id=?",
+                             (merged, int(rows[0]["id"])))
+                victims = [int(r["id"]) for r in rows[1:]]
+                conn.execute(
+                    f"DELETE FROM messages WHERE id IN ({','.join('?' * len(victims))})",
+                    victims)
+        conn.commit()
+    return len(groups)
+
+
+def rename_authors_map(run_id: str, mapping: dict[str, str], *, label: str) -> int:
+    """Переименование пачкой: {старое имя: новое}. → сколько сообщений задето."""
+    mapping = {k: v for k, v in (mapping or {}).items() if k and v and k != v}
+    if not mapping:
+        return 0
+    placeholders = ",".join("?" * len(mapping))
+    with _lock:
+        conn = _connect()
+        ids = [r["id"] for r in conn.execute(
+            f"SELECT id FROM messages WHERE run_id=? AND author IN ({placeholders})",
+            [run_id, *mapping])]
+        if not ids:
+            return 0
+        with _journal(conn, run_id, label, ids):
+            conn.executemany(
+                "UPDATE messages SET author=? WHERE run_id=? AND author=?",
+                [(new, run_id, old) for old, new in mapping.items()])
+        conn.commit()
+    return len(ids)
+
+
 def move_message(msg_id: int, *, after_id: int | None = None,
                  before_id: int | None = None, direction: str | None = None) -> bool:
     """
@@ -960,7 +1107,8 @@ def select_ids(run_id: str, *, ids: list[int] | None = None,
                authors: list[str] | None = None, q: str | None = None,
                role: str | None = None, chat: str | None = None,
                after: str | None = None, before: str | None = None,
-               hidden: str | None = "all") -> list[dict]:
+               hidden: str | None = "all", q_regex: bool = False,
+               scene: int | None = None) -> list[dict]:
     """
     Строки под областью действия массовой операции.
 
@@ -968,16 +1116,19 @@ def select_ids(run_id: str, *, ids: list[int] | None = None,
     что и в таблице, чтобы «заменить во всём, что сейчас на экране» работало
     предсказуемо.
     """
-    if ids:
-        ids = [int(i) for i in ids]
-        placeholders = ",".join("?" * len(ids))
-        sql = f"SELECT * FROM messages WHERE run_id=? AND id IN ({placeholders}) ORDER BY seq, id"
-        args = [run_id, *ids]
-    else:
-        tail, extra = _filter_sql(authors, after, before, q, role, hidden, chat)
-        sql = f"SELECT * FROM messages WHERE {tail} ORDER BY seq, id"
-        args = [run_id, *extra]
     with _lock:
         conn = _connect()
+        if ids:
+            ids = [int(i) for i in ids]
+            placeholders = ",".join("?" * len(ids))
+            sql = (f"SELECT * FROM messages WHERE run_id=? AND id IN ({placeholders}) "
+                   "ORDER BY seq, id")
+            args = [run_id, *ids]
+        else:
+            bounds = scene_range(conn, run_id, scene) if scene else None
+            tail, extra = _filter_sql(authors, after, before, q, role, hidden, chat,
+                                      q_regex, bounds)
+            sql = f"SELECT * FROM messages WHERE {tail} ORDER BY seq, id"
+            args = [run_id, *extra]
         rows = conn.execute(sql, args).fetchall()
     return [_msg_dict(r) for r in rows]

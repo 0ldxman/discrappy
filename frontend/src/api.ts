@@ -1,6 +1,7 @@
 // Тонкий клиент REST API discrapp. Все ответы — JSON, ошибки → Error(detail).
 
 import type {
+  Audit,
   AuthorCount,
   Channel,
   ChatCount,
@@ -8,13 +9,17 @@ import type {
   ExportFormat,
   Guild,
   History,
+  MarkupRole,
+  MentionItem,
   Message,
   MessagePage,
   PublicConfig,
   Role,
+  RunPrefs,
   RunSummary,
   Scene,
   SplitPreview,
+  SplitPreviewItem,
 } from "./types";
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -106,10 +111,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ start, end, extract_author: extractAuthor }),
     }),
-  splitAuto: (msgId: number, mode: SplitMode, extractAuthor = true) =>
+  splitAuto: (msgId: number, options: SplitOptions) =>
     req<{ items: Message[] }>(`/api/messages/${msgId}/split-auto`, {
       method: "POST",
-      body: JSON.stringify({ mode, extract_author: extractAuthor }),
+      body: JSON.stringify(options),
     }),
   insertMessage: (runId: string, payload: {
     after_id?: number; before_id?: number; author?: string; content?: string; role?: Role;
@@ -151,9 +156,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  autoSplit: (runId: string, payload: ScopedPayload & {
-    mode: SplitMode; extract_author?: boolean; preview?: boolean;
-  }) =>
+  autoSplit: (runId: string, payload: ScopedPayload & SplitOptions & { preview?: boolean }) =>
     req<SplitPreview & { changed: number }>(`/api/runs/${runId}/auto-split`, {
       method: "POST",
       body: JSON.stringify(payload),
@@ -162,6 +165,52 @@ export const api = {
     overwrite?: boolean; preview?: boolean;
   }) =>
     req<DiffPreview & { changed: number }>(`/api/runs/${runId}/detect-roles`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  reparse: (runId: string, payload: ScopedPayload & SplitOptions & { preview?: boolean }) =>
+    req<SplitPreview & { changed: number }>(`/api/runs/${runId}/reparse`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  invertRoles: (runId: string, payload: ScopedPayload & { preview?: boolean }) =>
+    req<{ changed: number }>(`/api/runs/${runId}/invert-roles`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  mergeRuns: (runId: string, payload: ScopedPayload & {
+    same_role?: boolean; separator?: string; preview?: boolean;
+  }) =>
+    req<DiffPreview & { changed: number }>(`/api/runs/${runId}/merge-runs`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  renameAuthorsRegex: (runId: string, payload: {
+    find: string; replace: string; case?: boolean; preview?: boolean;
+  }) =>
+    req<DiffPreview & { changed: number }>(`/api/runs/${runId}/rename-authors-regex`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  // --- Разбор: настройки и площадка для проверки ---
+  getPrefs: (runId: string) => req<RunPrefs>(`/api/runs/${runId}/prefs`),
+  savePrefs: (runId: string, patch: Partial<RunPrefs>) =>
+    req<RunPrefs>(`/api/runs/${runId}/prefs`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  getMentions: (runId: string) =>
+    req<{ items: MentionItem[]; unresolved: number }>(`/api/runs/${runId}/mentions`),
+  getAudit: (runId: string) => req<Audit>(`/api/runs/${runId}/audit`),
+  previewSplit: (msgId: number, payload: SplitOptions) =>
+    req<SplitPreviewItem>(`/api/messages/${msgId}/preview-split`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  previewText: (runId: string, payload: SplitOptions & { text: string; author?: string }) =>
+    req<{ parts: SplitPreviewItem["parts"] }>(`/api/runs/${runId}/preview-text`, {
       method: "POST",
       body: JSON.stringify(payload),
     }),
@@ -192,6 +241,8 @@ export interface MessageQuery {
   role?: string;
   hidden?: string; // "" — скрытые не показывать, "all" — все, "only" — только скрытые
   chat?: string;
+  q_regex?: boolean;
+  scene?: number; // id сообщения, открывающего сцену
   sort?: string;
   order?: string;
   limit?: number;
@@ -220,7 +271,19 @@ export interface ScopedPayload {
     after?: string;
     before?: string;
     hidden?: string;
+    q_regex?: boolean;
+    scene?: number;
   };
+}
+
+/** Настройки разбора, общие для разделения и предпросмотра. */
+export interface SplitOptions {
+  mode?: SplitMode;
+  extract_author?: boolean;
+  strong?: MarkupRole;
+  em?: MarkupRole;
+  plain?: MarkupRole;
+  strip_markup?: boolean;
 }
 
 export interface PreviewItem {

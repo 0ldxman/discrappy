@@ -339,6 +339,26 @@ main:has(.workbench) { max-width: 1600px; }
 .spinner { width: 16px; height: 16px; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin 0.7s linear infinite; display: inline-block; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
+/* ---------- Экспорт ---------- */
+.modal.xwide { max-width: 1000px; }
+.export-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 18px; }
+@media (max-width: 860px) { .export-grid { grid-template-columns: 1fr; } }
+.export-scenes {
+  list-style: none; margin: 0; padding: 6px 8px; max-height: 24vh; overflow-y: auto;
+  background: var(--bg-elev2); border: 1px solid var(--border); border-radius: var(--radius-sm);
+}
+.export-scenes li { padding: 2px 0; }
+.export-scenes .switch { font-size: 13px; align-items: flex-start; }
+.export-preview {
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--bg-elev2); padding: 10px; min-height: 200px;
+}
+.export-text {
+  margin: 6px 0 0; max-height: 52vh; overflow: auto; white-space: pre-wrap;
+  word-break: break-word; font-size: 12.5px; line-height: 1.6; color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
 /* ---------- Покраска ролей выделением ---------- */
 /* Палитра всплывает у курсора после выделения текста в ячейке: выделил кусок,
    ткнул роль — кусок стал отдельным постом с этой ролью. */

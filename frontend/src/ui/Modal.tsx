@@ -2,9 +2,11 @@
 
 import { useEffect, type ReactNode } from "react";
 
-export default function Modal({ title, wide, onClose, foot, children }: {
+export default function Modal({ title, wide, xwide, onClose, foot, children }: {
   title: ReactNode;
   wide?: boolean;
+  /** Ещё шире — для окон в две колонки (экспорт с предпросмотром). */
+  xwide?: boolean;
   onClose: () => void;
   foot?: ReactNode;
   children: ReactNode;
@@ -17,7 +19,7 @@ export default function Modal({ title, wide, onClose, foot, children }: {
 
   return (
     <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className={`modal${wide ? " wide" : ""}`}>
+      <div className={`modal${wide ? " wide" : ""}${xwide ? " xwide" : ""}`}>
         <div className="modal-head">
           <h2>{title}</h2>
           <button className="btn ghost sm" onClick={onClose} title="Закрыть">✕</button>

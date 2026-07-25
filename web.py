@@ -1357,7 +1357,37 @@ async def api_audit(run_id: str) -> dict:
     }
 
 
-def _export_doc(run_id: str, fmt: str) -> tuple[str, str, str]:
+def _int_list(raw: str) -> list[int]:
+    """«3,17,42» → [3, 17, 42]; мусор молча отбрасываем."""
+    out: list[int] = []
+    for chunk in (raw or "").split(","):
+        chunk = chunk.strip()
+        if chunk.lstrip("-").isdigit():
+            out.append(int(chunk))
+    return out
+
+
+def _export_scope(run_id: str, scope: dict | None) -> list[dict]:
+    """
+    Строки под экспорт: весь прогон, выбранные сцены, текущие фильтры таблицы
+    или явно выделенные строки. Скрытые из экспорта не попадают никогда.
+    """
+    scope = scope or {}
+    filters = scope.get("filters") or {}
+    try:
+        return db.export_rows(
+            run_id, ids=scope.get("ids") or None, scenes=scope.get("scenes") or None,
+            authors=filters.get("authors") or None, q=filters.get("q") or None,
+            role=filters.get("role") or None, chat=filters.get("chat") or None,
+            after=filters.get("after") or None, before=filters.get("before") or None,
+            q_regex=bool(filters.get("q_regex")),
+        )
+    except re.error as exc:
+        raise HTTPException(400, f"Некорректное регулярное выражение: {exc}")
+
+
+def _export_doc(run_id: str, fmt: str,
+                scope: dict | None = None) -> tuple[str, str, str]:
     """Собирает документ прогона в формате fmt. → (текст, расширение, mime)."""
     run = db.get_run(run_id)
     if not run:
@@ -1366,32 +1396,60 @@ def _export_doc(run_id: str, fmt: str) -> tuple[str, str, str]:
         raise HTTPException(400, f"Неизвестный формат: {fmt}")
     stored = config_store.load()
     cfg = _cfg_from_params({**stored, **run.get("params", {})})
-    rows = db.iter_run_messages(run_id)
+    rows = _export_scope(run_id, scope)
     doc = exporters.build(fmt, rows, cfg, run=run)
     ext, mime = exporters.FORMATS[fmt]
     return doc, ext, mime
 
 
+def _attachment(doc: str, ext: str, mime: str, run_id: str) -> Response:
+    filename = f"scrape-{run_id}{ext}"
+    return Response(content=doc, media_type=mime,
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
 @app.get("/api/runs/{run_id}/document")
-async def api_document(run_id: str, format: str = "story") -> dict:
+async def api_document(run_id: str, format: str = "story", scenes: str = "",
+                       ids: str = "") -> dict:
     """Тот же документ, что и экспорт, но текстом в JSON — для панели предпросмотра."""
-    doc, _, _ = _export_doc(run_id, format)
+    scope = {"scenes": _int_list(scenes), "ids": _int_list(ids)}
+    doc, _, _ = _export_doc(run_id, format, scope)
     return {"format": format, "text": doc}
 
 
 @app.get("/api/runs/{run_id}/export")
-async def api_export(run_id: str, format: str = "txt"):
-    doc, ext, mime = _export_doc(run_id, format)
-    filename = f"scrape-{run_id}{ext}"
-    return Response(content=doc, media_type=mime,
-                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+async def api_export(run_id: str, format: str = "txt", scenes: str = "",
+                     ids: str = ""):
+    """Скачивание ссылкой: область задаётся списками id сцен/строк в query."""
+    scope = {"scenes": _int_list(scenes), "ids": _int_list(ids)}
+    doc, ext, mime = _export_doc(run_id, format, scope)
+    return _attachment(doc, ext, mime, run_id)
+
+
+@app.post("/api/runs/{run_id}/export")
+async def api_export_post(run_id: str, payload: dict):
+    """
+    То же скачивание, но областью может быть длинный список выделенных строк
+    или фильтры таблицы — в query-строку они бы не влезли.
+    """
+    doc, ext, mime = _export_doc(run_id, payload.get("format", "txt"), payload)
+    return _attachment(doc, ext, mime, run_id)
+
+
+@app.post("/api/runs/{run_id}/export/preview")
+async def api_export_preview(run_id: str, payload: dict) -> dict:
+    """Предпросмотр документа под ту же область — текстом, без скачивания."""
+    fmt = payload.get("format", "story")
+    doc, _, _ = _export_doc(run_id, fmt, payload)
+    rows = _export_scope(run_id, payload)
+    return {"format": fmt, "text": doc, "rows": len(rows)}
 
 
 @app.post("/api/runs/{run_id}/upload")
 async def api_upload(run_id: str, payload: dict) -> dict:
     """Экспортирует текущее состояние прогона из БД и заливает в Nextcloud."""
     fmt = payload.get("format", "obsidian")
-    doc, ext, _ = _export_doc(run_id, fmt)
+    doc, ext, _ = _export_doc(run_id, fmt, payload)
     stored = config_store.load()
     try:
         nc = nextcloud.NextcloudConfig.from_mapping(stored)

@@ -654,6 +654,57 @@ def iter_run_messages(run_id: str, *, include_hidden: bool = False) -> list[dict
     return [_msg_dict(r) for r in rows]
 
 
+def export_rows(run_id: str, *, ids: list[int] | None = None,
+                scenes: list[int] | None = None, include_hidden: bool = False,
+                authors: list[str] | None = None, q: str | None = None,
+                role: str | None = None, chat: str | None = None,
+                after: str | None = None, before: str | None = None,
+                q_regex: bool = False) -> list[dict]:
+    """
+    Строки для экспорта: весь прогон, выбранные сцены, текущие фильтры или
+    явный список id — всегда в порядке повествования (`seq`).
+
+    Приоритет как у массовых операций: явный список id перекрывает всё,
+    затем сцены, затем фильтры. Скрытые из экспорта строки отсеиваются, если
+    не попрошено обратное.
+    """
+    hidden_tail = "" if include_hidden else " AND COALESCE(hidden,0)=0"
+    with _lock:
+        conn = _connect()
+        if ids:
+            ids = [int(i) for i in ids]
+            placeholders = ",".join("?" * len(ids))
+            sql = (f"SELECT * FROM messages WHERE run_id=? AND id IN ({placeholders})"
+                   f"{hidden_tail} ORDER BY seq, id")
+            args: list = [run_id, *ids]
+        elif scenes:
+            # Каждая сцена — полуинтервал по seq; объединяем их в один OR-хвост.
+            parts: list[str] = []
+            args = [run_id]
+            for scene_id in scenes:
+                bounds = scene_range(conn, run_id, int(scene_id))
+                if bounds is None:
+                    continue
+                if bounds[1] is None:
+                    parts.append("seq >= ?")
+                    args.append(bounds[0])
+                else:
+                    parts.append("(seq >= ? AND seq < ?)")
+                    args.extend([bounds[0], bounds[1]])
+            if not parts:
+                return []
+            sql = (f"SELECT * FROM messages WHERE run_id=? AND ({' OR '.join(parts)})"
+                   f"{hidden_tail} ORDER BY seq, id")
+        else:
+            tail, extra = _filter_sql(authors, after, before, q, role,
+                                      "all" if include_hidden else None, chat, q_regex,
+                                      None)
+            sql = f"SELECT * FROM messages WHERE {tail} ORDER BY seq, id"
+            args = [run_id, *extra]
+        rows = conn.execute(sql, args).fetchall()
+    return [_msg_dict(r) for r in rows]
+
+
 def _msg_dict(r: sqlite3.Row) -> dict:
     return {
         "id": r["id"],

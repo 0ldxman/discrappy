@@ -250,16 +250,54 @@ export const api = {
     req<{ label: string }>(`/api/runs/${runId}/redo`, { method: "POST" }),
   getHistory: (runId: string) => req<History>(`/api/runs/${runId}/history`),
 
-  getDocument: (runId: string, format: ExportFormat = "story") =>
-    req<{ format: string; text: string }>(`/api/runs/${runId}/document?format=${format}`),
+  // --- Экспорт ---
+  getDocument: (runId: string, format: ExportFormat = "story", scenes?: number[]) =>
+    req<{ format: string; text: string }>(
+      `/api/runs/${runId}/document?format=${format}`
+        + (scenes?.length ? `&scenes=${scenes.join(",")}` : ""),
+    ),
   exportUrl: (runId: string, format: ExportFormat) =>
     `/api/runs/${runId}/export?format=${format}`,
+  previewExport: (runId: string, payload: ExportPayload) =>
+    req<{ format: string; text: string; rows: number }>(
+      `/api/runs/${runId}/export/preview`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  /** Скачивание с произвольной областью: POST → blob → «сохранить как». */
+  download: async (runId: string, payload: ExportPayload, filename: string) => {
+    const res = await fetch(`/api/runs/${runId}/export`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      let detail = res.statusText;
+      try {
+        detail = (await res.json()).detail ?? detail;
+      } catch {
+        /* тело не JSON */
+      }
+      throw new Error(detail);
+    }
+    const url = URL.createObjectURL(await res.blob());
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  },
   upload: (runId: string, payload: Record<string, unknown>) =>
     req<{ remote_path: string; link: string }>(`/api/runs/${runId}/upload`, {
       method: "POST",
       body: JSON.stringify(payload),
     }),
 };
+
+/** Что и в каком объёме экспортируем: формат + область (сцены / строки / фильтры). */
+export interface ExportPayload extends ScopedPayload {
+  format: ExportFormat;
+  scenes?: number[];
+}
 
 export interface MessageQuery {
   authors?: string[];

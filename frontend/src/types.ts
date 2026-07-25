@@ -193,7 +193,35 @@ export interface Audit {
   unresolved_mentions: number;
 }
 
-export type ExportFormat = "txt" | "obsidian" | "story" | "csv" | "json";
+export type ExportFormat =
+  | "txt" | "obsidian" | "story" | "script" | "html" | "dossier" | "csv" | "json";
+
+/** Описание формата для меню экспорта: подпись, расширение, зачем он нужен. */
+export interface FormatInfo {
+  f: ExportFormat;
+  label: string;
+  ext: string;
+  hint: string;
+  /** Читаемый документ (можно показать в предпросмотре), а не сырая выгрузка. */
+  readable?: boolean;
+}
+
+export const EXPORT_FORMATS: FormatInfo[] = [
+  { f: "story", label: "Повествование", ext: ".md", readable: true,
+    hint: "Сцены заголовками, действия курсивом, реплики с именем. Без времени и OOC." },
+  { f: "script", label: "Сценарий", ext: ".fountain", readable: true,
+    hint: "Формат Fountain: имя говорящего строкой, действия ремарками." },
+  { f: "html", label: "Страница HTML", ext: ".html",
+    hint: "Один файл: покраска по ролям, оглавление сцен, поиск. Открывается в браузере." },
+  { f: "dossier", label: "Досье персонажей", ext: ".md", readable: true,
+    hint: "Сводка по каждому персонажу и все его реплики по сценам." },
+  { f: "obsidian", label: "Obsidian", ext: ".md", readable: true,
+    hint: "Markdown с frontmatter и [[вики-ссылками]] на имена." },
+  { f: "txt", label: "Лог", ext: ".txt", readable: true,
+    hint: "Как есть: «[дата] (Имя): текст»." },
+  { f: "csv", label: "CSV", ext: ".csv", hint: "Таблица для Excel/Calc." },
+  { f: "json", label: "JSON", ext: ".json", hint: "Машинный формат со всеми полями." },
+];
 
 // Публичное представление конфига (секреты — как флаги *_set).
 export interface PublicConfig {

@@ -14,7 +14,7 @@ import CharactersPanel from "../components/CharactersPanel";
 import ScenesNav from "../components/ScenesNav";
 import StoryPane from "../components/StoryPane";
 import ToolsModal, { type Tab as ToolsTab } from "../components/ToolsModal";
-import UploadModal from "../components/UploadModal";
+import ExportModal from "../components/ExportModal";
 import PaintPalette, { type PaintPoint } from "../ui/PaintPalette";
 import {
   KIND_LABELS,
@@ -78,7 +78,8 @@ export default function RunTablePage() {
   const [menu, setMenu] = useState<{ at: MenuPosition; msg: Message; sel: Offsets | null } | null>(null);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [tools, setTools] = useState<ToolsTab | null>(null);
-  const [uploadOpen, setUploadOpen] = useState(false);
+  // Экспорт: null — закрыт, массив — открыт с этими предвыбранными сценами.
+  const [exportScenes, setExportScenes] = useState<number[] | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
 
   const runQ = useQuery({ queryKey: ["run", runId], queryFn: () => api.getRun(runId) });
@@ -566,8 +567,10 @@ export default function RunTablePage() {
           <AuditChips audit={auditQ.data} onOpen={setTools} />
           <button className={`btn sm ${storyOpen ? "primary" : ""}`}
                   onClick={() => setStoryOpen((v) => !v)}>📖 Предпросмотр</button>
-          <ExportButtons runId={runId} />
-          <button className="btn primary sm" onClick={() => setUploadOpen(true)}>☁ В Nextcloud</button>
+          <button className="btn primary sm" onClick={() => setExportScenes([])}
+                  title="Скачать или залить в Nextcloud: формат и что именно выгружать">
+            ⤓ Экспорт…
+          </button>
         </div>
       </div>
 
@@ -689,7 +692,8 @@ export default function RunTablePage() {
                 run: (v) => call(() => api.updateMessage(sc.id, { scene_title: v }), "Сцена переименована"),
               })}
               onClear={(sc: Scene) => call(
-                () => api.updateMessage(sc.id, { scene_title: "" }), "Сцена снята")} />
+                () => api.updateMessage(sc.id, { scene_title: "" }), "Сцена снята")}
+              onExport={setExportScenes} />
           <CharactersPanel
             authors={authorsQ.data ?? []}
             active={activeAuthors}
@@ -796,8 +800,13 @@ export default function RunTablePage() {
                     onDone={(msg) => { toast(msg, "ok"); invalidate(); }}
                     onClose={() => setTools(null)} />
       )}
-      {uploadOpen && <UploadModal runId={runId} defaultFormat={defaultFormat}
-                                  onClose={() => setUploadOpen(false)} />}
+      {exportScenes && (
+        <ExportModal runId={runId} runTitle={runTitle} scenes={scenesQ.data ?? []}
+                     initialScenes={exportScenes} initialFormat={defaultFormat}
+                     selectedIds={[...selected]} filters={filters}
+                     filtersActive={filtersActive}
+                     onClose={() => setExportScenes(null)} />
+      )}
       {dialog?.kind === "confirm" && (
         <ConfirmModal title={dialog.title} message={dialog.message} confirmLabel={dialog.label}
                       onConfirm={dialog.run} onClose={() => setDialog(null)} />
@@ -941,25 +950,6 @@ function Row({ m, index, daySeparator, selected, focused, flash, nicks, autoEdit
         </td>
       </tr>
     </>
-  );
-}
-
-// ---- Кнопки экспорта (скачивание файла) ----
-function ExportButtons({ runId }: { runId: string }) {
-  const fmts: { f: ExportFormat; label: string; title: string }[] = [
-    { f: "story", label: "📖", title: "Повествование (.md): сцены, действия курсивом, без меток времени" },
-    { f: "obsidian", label: ".md", title: "Obsidian: вики-ссылки на персонажей" },
-    { f: "txt", label: ".txt", title: "Плоский лог" },
-    { f: "csv", label: ".csv", title: "Таблица" },
-    { f: "json", label: ".json", title: "JSON" },
-  ];
-  return (
-    <span className="row" title="Скачать текущее состояние (после правок)">
-      <span className="muted small">Экспорт:</span>
-      {fmts.map(({ f, label, title }) => (
-        <a key={f} className="btn sm" href={api.exportUrl(runId, f)} title={title}>{label}</a>
-      ))}
-    </span>
   );
 }
 

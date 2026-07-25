@@ -5,7 +5,7 @@ import { useMemo } from "react";
 import type { Scene } from "../types";
 
 export default function ScenesNav({ scenes, currentId, activeScene, onJump, onFilter,
-                                    onRename, onClear }: {
+                                    onRename, onClear, onExport }: {
   scenes: Scene[];
   /** id сообщения, на котором сейчас фокус — чтобы подсветить текущую сцену. */
   currentId: number | null;
@@ -15,6 +15,8 @@ export default function ScenesNav({ scenes, currentId, activeScene, onJump, onFi
   onFilter: (scene: Scene | null) => void;
   onRename: (scene: Scene) => void;
   onClear: (scene: Scene) => void;
+  /** Открыть экспорт с этими сценами (пустой список — со всем прогоном). */
+  onExport: (sceneIds: number[]) => void;
 }) {
   // Текущая сцена — последняя, начавшаяся не позже строки под фокусом.
   const activeIndex = useMemo(() => {
@@ -33,6 +35,8 @@ export default function ScenesNav({ scenes, currentId, activeScene, onJump, onFi
       <div className="chars-head">
         <h2>Сцены <span className="muted small">{scenes.length}</span></h2>
         <span className="row">
+          <button className="btn ghost sm" title="Экспортировать выбранные сцены"
+                  onClick={() => onExport(scenes.map((s) => s.id))}>⤓</button>
           {activeScene > 0 && (
             <button className="btn ghost sm" title="Показать все сцены"
                     onClick={() => onFilter(null)}>✕</button>
@@ -58,6 +62,8 @@ export default function ScenesNav({ scenes, currentId, activeScene, onJump, onFi
                       title={activeScene === s.id
                         ? "Снять фильтр по сцене" : "Показать только сообщения этой сцены"}
                       onClick={() => onFilter(activeScene === s.id ? null : s)}>⧉</button>
+              <button className="btn ghost sm" title="Экспортировать только эту сцену"
+                      onClick={() => onExport([s.id])}>⤓</button>
               <button className="btn ghost sm" title="Переименовать сцену"
                       onClick={() => onRename(s)}>✎</button>
               <button className="btn ghost sm" title="Убрать начало сцены"

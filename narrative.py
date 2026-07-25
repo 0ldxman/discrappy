@@ -70,13 +70,15 @@ class MarkupProfile:
     """
     Чем считать размеченный кусок. "auto" — решать по составу сообщения.
 
-    Ставится на прогон целиком и переопределяется для отдельного персонажа:
-    конвенция — свойство игрока, а не текста.
+    Ставится на прогон целиком и переопределяется для отдельного персонажа.
+    Правила стиля (см. `signature`) перебивают профиль: форма строки — признак
+    более надёжный, чем имя, потому что один игрок ведёт несколько персонажей.
     """
 
-    strong: str = "auto"   # **жирное**
-    em: str = "auto"       # *курсив*, _курсив_
-    plain: str = "auto"    # неразмеченный текст
+    strongem: str = "auto"  # ***жирный курсив***, ___то же подчёркиваниями___
+    strong: str = "auto"    # **жирное**
+    em: str = "auto"        # *курсив*, _курсив_
+    plain: str = "auto"     # неразмеченный текст
     strip_markup: bool = True
 
     @classmethod
@@ -86,12 +88,13 @@ class MarkupProfile:
         def pick(key: str) -> str:
             value = str(data.get(key) or "auto").strip().lower()
             return value if value in allowed else "auto"
-        return cls(strong=pick("strong"), em=pick("em"), plain=pick("plain"),
+        return cls(strongem=pick("strongem"), strong=pick("strong"),
+                   em=pick("em"), plain=pick("plain"),
                    strip_markup=bool(data.get("strip_markup", True)))
 
     def to_dict(self) -> dict:
-        return {"strong": self.strong, "em": self.em, "plain": self.plain,
-                "strip_markup": self.strip_markup}
+        return {"strongem": self.strongem, "strong": self.strong, "em": self.em,
+                "plain": self.plain, "strip_markup": self.strip_markup}
 
 
 DEFAULT_PROFILE = MarkupProfile()
@@ -112,9 +115,26 @@ class Segment:
 
 @dataclass
 class _Span:
-    kind: str  # strong | em | plain
+    kind: str  # strongem | strong | em | plain
     text: str
     raw: str = field(default="")
+    # С куска срезали клей на стыке с разметкой («**действие** - реплика»).
+    # Само тире и есть признак речи, поэтому факт среза надо запомнить —
+    # иначе к моменту определения роли от него не останется следа.
+    glued: bool = field(default=False)
+
+
+# Маркер → вид куска. Тройной маркер держим отдельно от двойного: в Discord
+# это «жирный курсив», и игроки нередко отводят его под отстранённый голос —
+# описание обстановки, а не чьё-то конкретное действие.
+_MARKER_KINDS = {
+    "***": "strongem", "___": "strongem",
+    "**": "strong", "__": "strong",
+    "*": "em", "_": "em", "~~": "em",
+}
+# Виды размеченных кусков от «сильного» к «слабому» — в этом порядке им
+# раздаются роли, когда игрок различает несколько уровней.
+_MARKED_KINDS = ("strongem", "strong", "em")
 
 
 # ------------------------------- Имена -------------------------------------
@@ -169,8 +189,7 @@ def _spans_of(line: str) -> list[_Span]:
         if m.start() > pos:
             chunk = line[pos:m.start()]
             spans.append(_Span("plain", chunk, chunk))
-        marker = m.group(1)
-        kind = "em" if marker in ("*", "_", "~~") else "strong"
+        kind = _MARKER_KINDS.get(m.group(1), "strong")
         spans.append(_Span(kind, m.group(2), m.group(0)))
         pos = m.end()
     if pos < len(line):
@@ -185,61 +204,105 @@ def _is_ooc(text: str) -> bool:
             or low.startswith(("//", "ooc:", "ооц:", "оос:")))
 
 
-def _plain_role(text: str, *, has_author: bool) -> str:
+def _plain_role(text: str, *, has_author: bool, glued: bool = False) -> str:
     """Роль неразмеченного текста, когда подсказать нечему."""
     t = text.strip()
     if not t:
         return ROLE_NARRATION
-    if _DASH_SPEECH.match(t) or _QUOTED.search(t) or has_author:
+    if glued or _DASH_SPEECH.match(t) or _QUOTED.search(t) or has_author:
         return ROLE_SPEECH
     return ROLE_NARRATION
 
 
-def _resolve_roles(spans: list[_Span], profile: MarkupProfile, *,
-                   has_author: bool) -> dict[str, str]:
-    """
-    Что означает каждый вид куска именно в этом сообщении.
+def _has_bare_text(spans: list[_Span]) -> bool:
+    """Есть ли среди кусков неразмеченный текст — не один только клей « - »."""
+    for span in spans:
+        if span.kind != "plain":
+            continue
+        rest = _SEP_TAIL.sub("", _SEP_HEAD.sub("", span.text)).strip()
+        if rest:
+            return True
+    return False
 
-    Если игрок использовал в одном сообщении и `**`, и `*` — значит, он ими
-    что-то различает: жирное идёт под речь, курсив под действие. Если разметка
-    соседствует с обычным текстом — размеченное это действие, а голый текст речь.
-    Явно заданный профиль перебивает оба вывода.
+
+def _auto_roles(spans: list[_Span]) -> dict[str, str]:
+    """
+    Догадка о том, что чем размечено, по составу одного сообщения.
+
+    Принципы, по убыванию силы:
+
+    1. `***` (тройной маркер) — всегда нарратив. Это «жирный курсив», уровень
+       выше обычного жирного; кто до него дотянулся, обычно отделяет им
+       отстранённый голос — обстановку, а не чьё-то конкретное действие.
+    2. Речь занимает голый текст, если он есть; тогда остальная разметка идёт
+       под действие, а старший из двух оставшихся уровней — под нарратив.
+    3. Голого текста нет — речи жить негде, кроме разметки: её забирает
+       старший из оставшихся уровней.
     """
     kinds = {s.kind for s in spans}
-    has_strong, has_em = "strong" in kinds, "em" in kinds
+    present = [k for k in _MARKED_KINDS if k in kinds]
+    roles: dict[str, str] = {}
 
-    if profile.strong != "auto":
-        strong = profile.strong
-    elif has_strong and has_em:
-        strong = ROLE_SPEECH
+    if not present:
+        return {"plain": ""}  # решается по самому тексту
+
+    bare = _has_bare_text(spans)
+    rest = [k for k in present if k != "strongem"]
+    if "strongem" in present:
+        roles["strongem"] = ROLE_NARRATION
+
+    if len(rest) >= 2:
+        if not bare:
+            roles[rest[0]] = ROLE_SPEECH
+        else:
+            # Нарратив мог уже уйти к ***; тогда обоим уровням остаётся действие.
+            roles[rest[0]] = ROLE_ACTION if "strongem" in present else ROLE_NARRATION
+        for kind in rest[1:]:
+            roles[kind] = ROLE_ACTION
+    elif rest:
+        roles[rest[0]] = ROLE_ACTION
+
+    if bare:
+        # Разметка занята действием — значит, голый текст это речь. Если же
+        # действия среди неё нет, решаем по самому тексту (тире, кавычки, имя).
+        roles["plain"] = ROLE_SPEECH if ROLE_ACTION in roles.values() else ""
     else:
-        strong = ROLE_ACTION
+        roles["plain"] = ""
+    return roles
 
-    em = profile.em if profile.em != "auto" else ROLE_ACTION
 
-    if profile.plain != "auto":
-        plain = profile.plain
-    elif has_strong or has_em:
-        present = set()
-        if has_strong:
-            present.add(strong)
-        if has_em:
-            present.add(em)
-        # Разметка занята под действие — значит, голый текст это речь.
-        plain = ROLE_SPEECH if ROLE_ACTION in present else ROLE_NARRATION
-    else:
-        plain = ""  # решается по тексту куска
+def _resolve_roles(spans: list[_Span], profile: MarkupProfile, *,
+                   has_author: bool, rule: dict[str, str] | None = None) -> dict[str, str]:
+    """
+    Что означает каждый вид куска в этом сообщении.
 
-    return {"strong": strong, "em": em, "plain": plain}
+    Приоритет: правило стиля (размечено по форме строки) → профиль персонажа или
+    прогона → догадка по составу. Правило выше профиля намеренно: форма строки
+    надёжнее имени, потому что один игрок ведёт нескольких персонажей.
+    """
+    auto = _auto_roles(spans)
+    override = {"strongem": profile.strongem, "strong": profile.strong,
+                "em": profile.em, "plain": profile.plain}
+    rule = rule or {}
+    resolved = {}
+    for kind in (*_MARKED_KINDS, "plain"):
+        if rule.get(kind) in ROLES:
+            resolved[kind] = rule[kind]
+            continue
+        forced = override[kind]
+        resolved[kind] = forced if forced != "auto" else auto.get(kind, ROLE_ACTION)
+    return resolved
 
 
 def segment_line(line: str, *, known: set[str] | frozenset[str] = frozenset(),
-                 profile: MarkupProfile = DEFAULT_PROFILE) -> list[Segment]:
+                 profile: MarkupProfile = DEFAULT_PROFILE,
+                 rules: dict[tuple, dict[str, str]] | None = None) -> list[Segment]:
     """Одна строка → список кусков с ролями (и именем, если оно было префиксом)."""
     if _is_ooc(line):
         # Проверяем до всего остального: «((текст))» иначе выглядит как имя в скобках.
         return [Segment(text=line.strip(), role=ROLE_OOC)]
 
+    original = line
     author = None
     m = _BRACKET_NAME.match(line)
     if m:
@@ -255,7 +318,9 @@ def segment_line(line: str, *, known: set[str] | frozenset[str] = frozenset(),
         if span.kind != "plain":
             continue
         if i > 0 and spans[i - 1].kind != "plain":
-            span.text = _SEP_HEAD.sub("", span.text)
+            stripped = _SEP_HEAD.sub("", span.text)
+            span.glued = span.glued or stripped != span.text
+            span.text = stripped
         if i + 1 < len(spans) and spans[i + 1].kind != "plain":
             span.text = _SEP_TAIL.sub("", span.text)
     spans = [s for s in spans if s.text.strip()]
@@ -267,7 +332,8 @@ def segment_line(line: str, *, known: set[str] | frozenset[str] = frozenset(),
     if author is None and len(spans) == 1 and spans[0].kind == "plain":
         author, spans[0].text = extract_author(spans[0].text, known)
 
-    roles = _resolve_roles(spans, profile, has_author=author is not None)
+    rule = (rules or {}).get(signature(original))
+    roles = _resolve_roles(spans, profile, has_author=author is not None, rule=rule)
     out: list[Segment] = []
     for span in spans:
         text = (span.text if profile.strip_markup else span.raw).strip()
@@ -276,14 +342,16 @@ def segment_line(line: str, *, known: set[str] | frozenset[str] = frozenset(),
         if _is_ooc(span.text):
             role = ROLE_OOC
         else:
-            role = roles[span.kind] or _plain_role(span.text, has_author=author is not None)
+            role = roles[span.kind] or _plain_role(
+                span.text, has_author=author is not None, glued=span.glued)
         out.append(Segment(text=text, role=role, author=author))
     return out
 
 
 def segment_text(text: str, *, mode: str = "smart",
                  known: set[str] | frozenset[str] = frozenset(),
-                 profile: MarkupProfile = DEFAULT_PROFILE) -> list[Segment]:
+                 profile: MarkupProfile = DEFAULT_PROFILE,
+                 rules: dict[tuple, dict[str, str]] | None = None) -> list[Segment]:
     """
     Сообщение → куски повествования.
 
@@ -300,26 +368,27 @@ def segment_text(text: str, *, mode: str = "smart",
 
     if mode == "paragraphs":
         chunks = [p.strip() for p in re.split(r"\n[ \t]*\n", text) if p.strip()]
-        return _merge([_whole(chunk, i, known, profile) for i, chunk in enumerate(chunks)])
+        return _merge([_whole(chunk, i, known, profile, rules) for i, chunk in enumerate(chunks)])
 
     lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
     if mode == "lines":
-        return _merge([_whole(line, i, known, profile) for i, line in enumerate(lines)])
+        return _merge([_whole(line, i, known, profile, rules) for i, line in enumerate(lines)])
 
     segments: list[Segment] = []
     for i, line in enumerate(lines):
-        for seg in segment_line(line, known=known, profile=profile):
+        for seg in segment_line(line, known=known, profile=profile, rules=rules):
             seg.line = i
             segments.append(seg)
     return _merge(segments)
 
 
-def _whole(chunk: str, line: int, known, profile: MarkupProfile) -> Segment:
+def _whole(chunk: str, line: int, known, profile: MarkupProfile,
+           rules: dict[tuple, dict[str, str]] | None = None) -> Segment:
     """Кусок целиком, без разрезания внутри — только определение роли и имени."""
     if _is_ooc(chunk):
         return Segment(text=chunk.strip(), role=ROLE_OOC, line=line)
     author, rest = extract_author(chunk, known)
-    role = detect_role(chunk, profile=profile)
+    role = detect_role(chunk, profile=profile, rules=rules)
     text = (rest if author else chunk).strip()
     if profile.strip_markup:
         # Снимаем обрамление только если размечен весь кусок целиком: у
@@ -342,12 +411,13 @@ def _merge(segments: list[Segment]) -> list[Segment]:
     return out
 
 
-def detect_role(text: str, *, profile: MarkupProfile = DEFAULT_PROFILE) -> str:
+def detect_role(text: str, *, profile: MarkupProfile = DEFAULT_PROFILE,
+                rules: dict[tuple, dict[str, str]] | None = None) -> str:
     """Роль сообщения целиком — по первому куску его разбора."""
     for line in (text or "").split("\n"):
         if not line.strip():
             continue
-        parts = segment_line(line, profile=profile)
+        parts = segment_line(line, profile=profile, rules=rules)
         if parts:
             return parts[0].role
     return ROLE_NARRATION
@@ -367,6 +437,207 @@ def is_informative(text: str) -> bool:
         return False
     return bool(_SPAN.search(t) or _BRACKET_NAME.match(t) or _DASH_SPEECH.match(t)
                 or _QUOTED.search(t) or _is_ooc(t))
+
+
+# ------------------------------- Сигнатуры -----------------------------------
+#
+# Сигнатура — наблюдаемая ФОРМА строки: какие уровни разметки в ней есть, стоит
+# ли рядом голый текст, есть ли имя в скобках, тире, кавычки. Ни автора, ни
+# отправителя в ней нет намеренно: конвенция разметки — свойство текста, а не
+# человека. Один игрок ведёт нескольких персонажей, у прокси-ботов отправитель
+# вообще не наш; форма же видна всегда и одинакова у всех, кто пишет похоже.
+#
+# Строки с одинаковой сигнатурой размечаются одним правилом (см. `style_rules`
+# в prefs): пользователь размечает форму один раз, и решение ложится на все
+# такие строки прогона, кем бы они ни были написаны.
+
+_SIG_MARKS = "marks"      # уровни разметки, через «|»
+_SIG_BARE = "bare"        # рядом с разметкой есть голый текст
+_SIG_NAME = "name"        # «(Имя) - …»
+_SIG_DASH = "dash"        # тире реплики: "sp" с пробелом, "no" вплотную
+_SIG_QUOTE = "quote"      # кавычки
+_SIG_OOC = "ooc"
+
+_KIND_MARKS = {"strongem": "***", "strong": "**", "em": "*"}
+
+
+def signature(line: str) -> tuple:
+    """Форма строки — ключ, по которому строки группируются в стили."""
+    text = (line or "").strip()
+    if not text:
+        return ()
+    if _is_ooc(text):
+        return ((_SIG_OOC, "1"),)
+
+    body = text
+    has_name = bool(_BRACKET_NAME.match(body))
+    if has_name:
+        body = body[_BRACKET_NAME.match(body).end():]
+
+    spans = _spans_of(body)
+    kinds = {s.kind for s in spans}
+    marks = "|".join(_KIND_MARKS[k] for k in _MARKED_KINDS if k in kinds)
+
+    parts = [(_SIG_MARKS, marks or "—")]
+    if marks and _has_bare_text(spans):
+        parts.append((_SIG_BARE, "1"))
+    if has_name:
+        parts.append((_SIG_NAME, "1"))
+    if _DASH_SPEECH.match(body):
+        parts.append((_SIG_DASH, "sp" if re.match(r"^\s*[-—–]\s+", body) else "no"))
+    if _QUOTED.search(body):
+        parts.append((_SIG_QUOTE, "1"))
+    return tuple(parts)
+
+
+_SIG_WORDS = {
+    _SIG_BARE: "голый текст рядом",
+    _SIG_NAME: "имя в скобках",
+    _SIG_QUOTE: "кавычки",
+    _SIG_OOC: "OOC",
+}
+
+
+def signature_label(sig: tuple) -> str:
+    """Сигнатура человеческими словами — для списка стилей и подписи мазка."""
+    if not sig:
+        return "пусто"
+    words = []
+    for key, value in sig:
+        if key == _SIG_MARKS:
+            words.append("без разметки" if value == "—" else value)
+        elif key == _SIG_DASH:
+            words.append("тире с пробелом" if value == "sp" else "тире вплотную")
+        else:
+            words.append(_SIG_WORDS.get(key, key))
+    return ", ".join(words)
+
+
+def signature_kinds(sig: tuple) -> list[str]:
+    """Какие виды кусков встречаются в такой форме — что можно назначать."""
+    if not sig or sig[0][0] == _SIG_OOC:
+        return []
+    marks = dict(sig).get(_SIG_MARKS, "—")
+    kinds = [k for k in _MARKED_KINDS if marks != "—" and _KIND_MARKS[k] in marks.split("|")]
+    if marks == "—" or dict(sig).get(_SIG_BARE):
+        kinds.append("plain")
+    return kinds
+
+
+def snap_to_span(line: str, start: int, end: int) -> tuple[int, int, str]:
+    """
+    Кусок, на который легло выделение: его границы и вид.
+
+    Мышью выделяют видимый текст, а в сообщении рядом с ним лежит обрамление.
+    Поэтому границы подтягиваем: у размеченного куска — наружу, вместе со
+    звёздочками (иначе они остались бы висеть отдельными огрызками), у голого
+    текста — внутрь, без клея « - » на стыке.
+
+    Вид пустой, а границы — исходные, если выделение не легло на кусок:
+    обобщать не из чего, красим ровно то, что выделено.
+    """
+    text = line or ""
+    offset = 0
+    m = _BRACKET_NAME.match(text)
+    if m:
+        offset = m.end()
+        text = text[offset:]
+
+    pos = 0
+    for span in _spans_of(text):
+        base = pos + offset
+        pos += len(span.raw)
+        inner = _inner_range(span, base)
+        outer = (base, base + len(span.raw))
+        if _covers(start, end, *inner) or _covers(start, end, *outer):
+            return (*(outer if span.kind != "plain" else inner), span.kind)
+    return (start, end, "")
+
+
+def trim_glue(text: str, *, head: bool = False, tail: bool = False) -> str:
+    """
+    Срезает клей « - », «—», «:» с краёв куска, оставшегося после разреза.
+
+    Срезаем только ту сторону, что смотрит на разрез: с другой стороны тире
+    может быть значимым — «-А за бутылку Бурбона?» это реплика, а не мусор.
+    """
+    out = text or ""
+    if head:
+        out = _SEP_HEAD.sub("", out)
+    if tail:
+        out = _SEP_TAIL.sub("", out)
+    return out.strip()
+
+
+def signature_of_span(line: str, start: int, end: int) -> tuple[tuple, str]:
+    """
+    Сигнатура строки и вид куска, попавшего в выделение [start, end).
+
+    По ним строится правило «в такой форме этот вид означает такую роль». Вид
+    пустой, если выделение не легло на границы куска.
+    """
+    return (signature(line), snap_to_span(line, start, end)[2])
+
+
+def _inner_range(span: _Span, base: int) -> tuple[int, int]:
+    """
+    Границы значимого текста куска в исходной строке.
+
+    Мышью выделяют слова, а не обрамление: у `**Ян закурил**` это «Ян закурил»,
+    у голого « - Ну и денёк.» — «Ну и денёк.» без клея впереди.
+    """
+    raw = span.raw
+    body = span.text if span.kind != "plain" else _SEP_TAIL.sub("", _SEP_HEAD.sub("", raw))
+    body = body.strip()
+    if not body:
+        return (base, base + len(raw))
+    at = raw.find(body)
+    if at < 0:
+        return (base, base + len(raw))
+    return (base + at, base + at + len(body))
+
+
+def _covers(start: int, end: int, low: int, high: int) -> bool:
+    """Выделение легло на кусок, если совпало по краям с точностью до пробела."""
+    return abs(start - low) <= 1 and abs(end - high) <= 1
+
+
+# --- Хранение правил -------------------------------------------------------
+# В prefs правило лежит как {"sig": [["marks","**"],["bare","1"]],
+#                            "roles": {"strong": "action", "plain": "speech"}}.
+# Сигнатура — список пар, а не словарь: порядок частей задаёт вид подписи, и
+# JSON-объект его бы не сохранил.
+
+def sig_to_json(sig: tuple) -> list[list[str]]:
+    return [[k, v] for k, v in sig]
+
+
+def sig_from_json(data) -> tuple:
+    out = []
+    for pair in data or []:
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            out.append((str(pair[0]), str(pair[1])))
+    return tuple(out)
+
+
+def load_style_rules(raw) -> dict[tuple, dict[str, str]]:
+    """Список правил из prefs → карта «сигнатура → роли видов»."""
+    rules: dict[tuple, dict[str, str]] = {}
+    for item in raw or []:
+        if not isinstance(item, dict):
+            continue
+        sig = sig_from_json(item.get("sig"))
+        roles = {k: v for k, v in (item.get("roles") or {}).items()
+                 if k in (*_MARKED_KINDS, "plain") and v in ROLES}
+        if sig and roles:
+            rules[sig] = {**rules.get(sig, {}), **roles}
+    return rules
+
+
+def dump_style_rules(rules: dict[tuple, dict[str, str]]) -> list[dict]:
+    """Карта правил → список для prefs (стабильный порядок — по подписи)."""
+    return [{"sig": sig_to_json(sig), "roles": roles}
+            for sig, roles in sorted(rules.items(), key=lambda kv: signature_label(kv[0]))]
 
 
 def invert_role(role: str) -> str:

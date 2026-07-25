@@ -159,14 +159,21 @@ table.log-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .cell-edit { width: 100%; background: var(--bg); border: 1px solid var(--accent); border-radius: 4px; color: var(--text); padding: 4px 6px; font: inherit; }
 
 .log-table td.seq { text-align: right; font-variant-numeric: tabular-nums; width: 44px; }
-.log-table td.msg .msg-text { white-space: pre-wrap; word-break: break-word; cursor: context-menu; }
+.log-table td.msg .msg-text { white-space: pre-wrap; word-break: break-word; cursor: context-menu; min-height: 1.4em; }
+/* Пустая ячейка иначе схлопывается в ноль высоты, и попасть по ней мышью нельзя. */
+.log-table td.msg .msg-empty { color: var(--faint); font-style: italic; cursor: text; }
 .log-table td.msg .msg-text::selection,
 .log-table td.msg .msg-text ::selection { background: rgba(91, 140, 255, 0.45); }
 .row-focused td { box-shadow: inset 2px 0 0 var(--accent); }
 .row-hidden td.msg, .row-hidden td.author { opacity: 0.45; text-decoration: line-through; }
-.role-action td.msg { color: #c9b6f5; font-style: italic; }
-.role-ooc td.msg { color: var(--faint); }
-.role-narration td.msg { color: #d5dbe6; }
+/* Роли: цвет текста + едва заметная заливка. Заливка нужна, чтобы отличать
+   «размечено» от «не трогали», поэтому она есть и у речи, хотя цвет у той
+   дефолтный. Держим её прозрачной: плашки в полную силу превратили бы
+   таблицу в светофор и мешали читать длинные сообщения. */
+.role-speech    td.msg { background: rgba(230, 233, 239, 0.05); }
+.role-action    td.msg { color: #c9b6f5; font-style: italic; background: rgba(201, 182, 245, 0.10); }
+.role-narration td.msg { color: #f2c17d; background: rgba(242, 193, 125, 0.10); }
+.role-ooc       td.msg { color: var(--faint); background: rgba(107, 114, 128, 0.10); }
 .role-dot { margin-right: 6px; opacity: 0.85; }
 
 /* Строки-разделители внутри таблицы */
@@ -331,3 +338,42 @@ main:has(.workbench) { max-width: 1600px; }
 
 .spinner { width: 16px; height: 16px; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin 0.7s linear infinite; display: inline-block; }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* ---------- Покраска ролей выделением ---------- */
+/* Палитра всплывает у курсора после выделения текста в ячейке: выделил кусок,
+   ткнул роль — кусок стал отдельным постом с этой ролью. */
+.paint-palette {
+  position: fixed; z-index: 60; display: flex; gap: 4px; padding: 4px;
+  background: var(--bg-elev2); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); box-shadow: var(--shadow);
+}
+.paint-btn {
+  border: 1px solid transparent; border-radius: 5px; background: transparent;
+  color: var(--text); font: inherit; font-size: 12px; padding: 3px 8px; cursor: pointer;
+  white-space: nowrap;
+}
+.paint-btn:hover { border-color: var(--border); background: var(--bg-elev); }
+.paint-btn.speech    { color: #e6e9ef; }
+.paint-btn.action    { color: #c9b6f5; font-style: italic; }
+.paint-btn.narration { color: #f2c17d; }
+.paint-btn.ooc       { color: var(--faint); }
+
+/* Полоска «правило выведено»: обобщение никогда не применяется молча. */
+.paint-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin-top: 10px; padding: 8px 12px; font-size: 12.5px;
+  background: linear-gradient(90deg, rgba(242, 193, 125, 0.12), transparent);
+  border: 1px solid rgba(242, 193, 125, 0.35); border-radius: var(--radius-sm);
+}
+.paint-bar .sig { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text); }
+
+/* ---------- Вкладка «Стили» ---------- */
+.style-item { padding: 10px 0; border-bottom: 1px solid var(--border-soft); }
+.style-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.style-sig { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 600; }
+.style-count { color: var(--muted); font-size: 12px; }
+.style-examples { margin: 6px 0; padding-left: 10px; border-left: 2px solid var(--border);
+  color: var(--muted); font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+.style-kinds { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 6px; }
+.style-kind { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.style-kind select { min-width: 108px; }

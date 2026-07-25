@@ -31,15 +31,18 @@ export default function Modal({ title, wide, onClose, foot, children }: {
 
 /** Модалка с одним текстовым полем — замена window.prompt. */
 export function PromptModal({ title, label, initial = "", confirmLabel = "Применить",
-                             onSubmit, onClose }: {
+                             options, onSubmit, onClose }: {
   title: string;
   label: string;
   initial?: string;
   confirmLabel?: string;
+  /** Готовые варианты (выпадают подсказкой, но можно ввести своё). */
+  options?: string[];
   onSubmit: (value: string) => void;
   onClose: () => void;
 }) {
   let value = initial;
+  const listId = options?.length ? `prompt-options-${title.replace(/\W+/g, "-")}` : undefined;
   return (
     <Modal title={title} onClose={onClose} foot={
       <>
@@ -50,12 +53,17 @@ export function PromptModal({ title, label, initial = "", confirmLabel = "При
       </>
     }>
       <label className="field">{label}
-        <input className="input" autoFocus defaultValue={initial}
+        <input className="input" autoFocus defaultValue={initial} list={listId}
                onChange={(e) => { value = e.target.value; }}
                onKeyDown={(e) => {
                  if (e.key === "Enter" && value.trim()) { onSubmit(value.trim()); onClose(); }
                }} />
       </label>
+      {listId && (
+        <datalist id={listId}>
+          {options!.map((o) => <option key={o} value={o} />)}
+        </datalist>
+      )}
     </Modal>
   );
 }

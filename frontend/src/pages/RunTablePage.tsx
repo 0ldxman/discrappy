@@ -15,9 +15,12 @@ import ScenesNav from "../components/ScenesNav";
 import StoryPane from "../components/StoryPane";
 import ToolsModal, { type Tab as ToolsTab } from "../components/ToolsModal";
 import UploadModal from "../components/UploadModal";
+import PaintPalette, { type PaintPoint } from "../ui/PaintPalette";
 import {
+  KIND_LABELS,
   ROLE_LABELS,
   type Audit, type ExportFormat, type Message, type Role, type Scene,
+  type SpanKind, type Signature,
 } from "../types";
 
 const PAGE = 200;
@@ -29,7 +32,8 @@ const ROLE_ICONS: Record<Exclude<Role, "">, string> = {
 /** Ленивое подтверждение/ввод: модалка описывается данными, а не JSX. */
 type Dialog =
   | { kind: "confirm"; title: string; message: string; label: string; run: () => void }
-  | { kind: "prompt"; title: string; label: string; initial: string; confirm: string; run: (v: string) => void };
+  | { kind: "prompt"; title: string; label: string; initial: string; confirm: string;
+      options?: string[]; run: (v: string) => void };
 
 export default function RunTablePage() {
   const { runId = "" } = useParams();
@@ -58,6 +62,17 @@ export default function RunTablePage() {
   // Прыжок к сообщению: строки может ещё не быть в DOM при бесконечной прокрутке.
   const [pendingJump, setPendingJump] = useState<number | null>(null);
   const [flashId, setFlashId] = useState<number | null>(null);
+  // Сообщение, у которого надо открыть поле ввода, как только строка появится.
+  // Колбэк держим стабильным: иначе эффект в строке пересобирался бы на каждый
+  // рендер и сбрасывал набранный текст.
+  const [autoEditId, setAutoEditId] = useState<number | null>(null);
+  const clearAutoEdit = useCallback(() => setAutoEditId(null), []);
+
+  // --- Покраска: палитра у выделения и выведенное из мазка правило ---
+  const [paint, setPaint] = useState<{ at: PaintPoint; msg: Message; sel: Offsets } | null>(null);
+  const [rule, setRule] = useState<
+    { sig: Signature; kind: SpanKind; role: Exclude<Role, "">; label: string; matches: number } | null
+  >(null);
 
   // --- Оверлеи ---
   const [menu, setMenu] = useState<{ at: MenuPosition; msg: Message; sel: Offsets | null } | null>(null);
@@ -140,15 +155,55 @@ export default function RunTablePage() {
   const undo = useCallback(() => call(() => api.undo(runId)), [call, runId]);
   const redo = useCallback(() => call(() => api.redo(runId)), [call, runId]);
 
+  // Вставленное сообщение пустое, и попасть по нулевой высоты ячейке мышью
+  // невозможно — поэтому сразу открываем у него поле ввода.
   const insertNear = useCallback((m: Message, where: "after" | "before") => {
-    call(() => api.insertMessage(runId, {
-      [where === "after" ? "after_id" : "before_id"]: m.id, author: m.author,
-    }), "Сообщение вставлено");
+    call(async () => {
+      const created = await api.insertMessage(runId, {
+        [where === "after" ? "after_id" : "before_id"]: m.id, author: m.author,
+      });
+      setAutoEditId(created.id);
+      setFocusId(created.id);
+      return created;
+    }, "Сообщение вставлено");
   }, [call, runId]);
 
   const cutSelection = useCallback((m: Message, sel: Offsets) => {
     call(() => api.splitAtSelection(m.id, sel.start, sel.end), "Разрезано");
   }, [call]);
+
+  /**
+   * Мазок: выделенный кусок становится отдельным постом с ролью.
+   *
+   * Если выделение легло на границы куска разметки, сервер выводит из него
+   * правило для всей такой формы строки — но не применяет его: обобщение
+   * предлагается полоской, а не случается молча.
+   */
+  const paintSelection = useCallback((m: Message, sel: Offsets, role: Exclude<Role, "">) => {
+    setPaint(null);
+    window.getSelection()?.removeAllRanges();
+    call(async () => {
+      const res = await api.paint(m.id, { start: sel.start, end: sel.end, role });
+      setRule(res.rule && res.matches > 1
+        ? { sig: res.rule.sig, kind: res.rule.kind as SpanKind, role,
+            label: res.rule.label, matches: res.matches }
+        : null);
+      return res;
+    }, `Помечено: ${ROLE_LABELS[role]}`);
+  }, [call]);
+
+  const applyRule = useCallback(() => {
+    if (!rule) return;
+    const learned = rule;
+    setRule(null);
+    call(async () => {
+      const res = await api.setStyle(runId, {
+        sig: learned.sig, roles: { [learned.kind]: learned.role },
+      });
+      qc.invalidateQueries({ queryKey: ["prefs", runId] });
+      return res;
+    }, `Правило запомнено: ${KIND_LABELS[rule.kind]} → ${ROLE_LABELS[rule.role]}`);
+  }, [call, qc, rule, runId]);
 
   const mergeSelected = useCallback(() => {
     if (selected.size < 2) return;
@@ -158,6 +213,25 @@ export default function RunTablePage() {
       return r;
     }, "Объединено");
   }, [call, runId, selected]);
+
+  /**
+   * Смена персонажа: для выделенных сообщений, а если выделения нет — для одного.
+   * Список уже встречавшихся имён идёт подсказкой, но своё вводить не запрещаем —
+   * иначе нельзя было бы завести персонажа, которого в логе ещё нет.
+   */
+  const askAuthor = useCallback((ids: number[], initial: string) => {
+    setDialog({
+      kind: "prompt", title: "Персонаж",
+      label: ids.length > 1 ? `Кому приписать эти сообщения (${ids.length})` : "Кому приписать сообщение",
+      initial, confirm: "Применить",
+      options: (authorsQ.data ?? []).map((a) => a.author),
+      run: (v) => call(async () => {
+        const r = await api.bulkSet(runId, ids, { author: v });
+        if (ids.length > 1) setSelected(new Set());
+        return r;
+      }, "Персонаж проставлен"),
+    });
+  }, [authorsQ.data, call, runId]);
 
   const mergeWith = useCallback((a: Message, b: Message | undefined) => {
     if (!b) return;
@@ -343,6 +417,11 @@ export default function RunTablePage() {
         label: "Разбор с настройками…", icon: "⚙",
         onClick: () => setTools("split"),
       },
+      {
+        label: "Разметить формы строк…", icon: "🎨",
+        hint: "или выделите текст мышью",
+        onClick: () => setTools("styles"),
+      },
       { sep: true },
       {
         label: "Показать в контексте", icon: "🔎",
@@ -385,6 +464,15 @@ export default function RunTablePage() {
         disabled: selected.size < 2, onClick: mergeSelected,
       },
       { sep: true },
+      {
+        label: selected.size > 1
+          ? `Сменить персонажа у выделенных (${selected.size})…`
+          : "Сменить персонажа…",
+        icon: "👤", hint: selected.size > 1 ? undefined : "или двойной клик по имени",
+        onClick: () => selected.size > 1
+          ? askAuthor([...selected], msg.author)
+          : askAuthor([msg.id], msg.author),
+      },
       {
         label: "Роль", choices: [
           ...(Object.keys(ROLE_LABELS) as Exclude<Role, "">[]).map((r) => ({
@@ -446,7 +534,7 @@ export default function RunTablePage() {
       },
     ];
   }, [menu, items, selected, call, runId, cutSelection, insertNear, mergeSelected,
-      mergeWith, filtersActive, sceneFilter, sceneOf, showInContext]);
+      mergeWith, askAuthor, filtersActive, sceneFilter, sceneOf, showInContext]);
 
   const runTitle = runQ.data?.title || runId.slice(0, 8);
   const params = runQ.data?.params as { output_format?: string } | undefined;
@@ -555,6 +643,11 @@ export default function RunTablePage() {
           <div className="toolbar" style={{ marginTop: 10 }}>
             <span className="muted small">Выбрано {selected.size}:</span>
             <button className="btn sm" disabled={selected.size < 2} onClick={mergeSelected}>⇶ Объединить</button>
+            <button className="btn sm" title="Приписать выделенные сообщения другому персонажу"
+                    onClick={() => askAuthor([...selected],
+                      items.find((m) => selected.has(m.id))?.author ?? "")}>
+              👤 Персонаж
+            </button>
             {(Object.keys(ROLE_LABELS) as Exclude<Role, "">[]).map((r) => (
               <button key={r} className="btn sm" title={`Роль: ${ROLE_LABELS[r]}`}
                       onClick={() => call(() => api.bulkSet(runId, [...selected], { role: r }), "Роль проставлена")}>
@@ -646,17 +739,37 @@ export default function RunTablePage() {
                      daySeparator={dayChanged(items[i - 1], m) && sort !== "author"}
                      selected={selected.has(m.id)} focused={focusId === m.id}
                      flash={flashId === m.id} nicks={nicks}
+                     autoEdit={autoEditId === m.id} onAutoEditDone={clearAutoEdit}
                      onToggle={() => toggleRow(m.id)}
                      onFocus={() => setFocusId(m.id)}
                      onSave={(patch) => call(() => api.updateMessage(m.id, patch))}
                      onInsertAfter={() => insertNear(m, "after")}
-                     onMenu={(at, sel) => setMenu({ at, msg: m, sel })} />
+                     onMenu={(at, sel) => setMenu({ at, msg: m, sel })}
+                     onPaint={(at, sel) => setPaint({ at, msg: m, sel })} />
               ))}
               {items.length === 0 && !msgQ.isLoading && (
                 <tr><td colSpan={8} className="empty">Ничего не найдено под текущими фильтрами.</td></tr>
               )}
             </tbody>
           </table>
+          {rule && (
+            <div className="paint-bar">
+              <span>
+                Понял: в форме <span className="sig">{rule.label}</span> —{" "}
+                <span className="sig">{KIND_LABELS[rule.kind]}</span> это{" "}
+                <b>{ROLE_LABELS[rule.role]}</b>
+              </span>
+              <span className="muted">Такая же форма ещё у {rule.matches - 1} строк</span>
+              <span className="right row">
+                <button className="btn sm primary" onClick={applyRule}>
+                  Применить ко всем
+                </button>
+                <button className="btn sm ghost" onClick={() => setRule(null)}>
+                  Только здесь
+                </button>
+              </span>
+            </div>
+          )}
           <div ref={sentinel} className="sentinel">
             {msgQ.isFetchingNextPage && <span className="spinner" />}
             {!msgQ.hasNextPage && items.length > 0 && (
@@ -672,6 +785,11 @@ export default function RunTablePage() {
       </div>
 
       {menu && <ContextMenu at={menu.at} items={menuItems} onClose={() => setMenu(null)} />}
+      {paint && (
+        <PaintPalette at={paint.at}
+                      onPick={(role) => paintSelection(paint.msg, paint.sel, role)}
+                      onClose={() => setPaint(null)} />
+      )}
       {tools && (
         <ToolsModal runId={runId} scope={scope} selectedCount={selected.size}
                     authors={authorsQ.data ?? []} initialTab={tools}
@@ -686,7 +804,7 @@ export default function RunTablePage() {
       )}
       {dialog?.kind === "prompt" && (
         <PromptModal title={dialog.title} label={dialog.label} initial={dialog.initial}
-                     confirmLabel={dialog.confirm} onSubmit={dialog.run}
+                     confirmLabel={dialog.confirm} options={dialog.options} onSubmit={dialog.run}
                      onClose={() => setDialog(null)} />
       )}
     </div>
@@ -694,8 +812,8 @@ export default function RunTablePage() {
 }
 
 // ---- Строка таблицы с инлайн-правкой, ролью и разделителями ----
-function Row({ m, index, daySeparator, selected, focused, flash, nicks, onToggle,
-               onFocus, onSave, onInsertAfter, onMenu }: {
+function Row({ m, index, daySeparator, selected, focused, flash, nicks, autoEdit, onAutoEditDone,
+               onToggle, onFocus, onSave, onInsertAfter, onMenu, onPaint }: {
   m: Message;
   index: number;
   daySeparator: boolean;
@@ -704,14 +822,26 @@ function Row({ m, index, daySeparator, selected, focused, flash, nicks, onToggle
   flash: boolean;
   /** id Discord → ник: подставляем, когда у старого прогона ник не сохранён. */
   nicks: Record<string, string>;
+  /** Открыть поле ввода сразу при появлении строки (только что вставленное сообщение). */
+  autoEdit: boolean;
+  onAutoEditDone: () => void;
   onToggle: () => void;
   onFocus: () => void;
   onSave: (patch: { author?: string; content?: string }) => void;
   onInsertAfter: () => void;
   onMenu: (at: MenuPosition, sel: Offsets | null) => void;
+  /** Выделили текст мышью — показать палитру ролей у курсора. */
+  onPaint: (at: PaintPoint, sel: Offsets) => void;
 }) {
   const [editAuthor, setEditAuthor] = useState<string | null>(null);
   const [editContent, setEditContent] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!autoEdit) return;
+    setEditContent(m.content);
+    onAutoEditDone();
+  }, [autoEdit, m.content, onAutoEditDone]);
+
   const dt = useMemo(() => new Date(m.ts), [m.ts]);
   const senderId = m.sender_id || m.author_id;
   const senderNick = m.sender || nicks[senderId] || "";
@@ -768,17 +898,23 @@ function Row({ m, index, daySeparator, selected, focused, flash, nicks, onToggle
         </td>
         <td className="msg">
           {editContent === null ? (
-            <div className="msg-text"
+            <div className={`msg-text${m.content ? "" : " msg-empty"}`}
+                 onClick={() => { if (!m.content) setEditContent(""); }}
                  onDoubleClick={() => setEditContent(m.content)}
+                 onMouseUp={(e) => {
+                   const sel = selectionOffsets(e.currentTarget);
+                   if (sel) onPaint({ x: e.clientX, y: e.clientY }, sel);
+                 }}
                  onContextMenu={(e) => {
                    e.preventDefault();
                    onFocus();
                    onMenu({ x: e.clientX, y: e.clientY }, selectionOffsets(e.currentTarget));
                  }}>
-              {m.content}
+              {m.content || "пусто — нажмите, чтобы ввести текст"}
             </div>
           ) : (
-            <textarea className="cell-edit" autoFocus rows={Math.min(12, editContent.split("\n").length + 1)}
+            <textarea className="cell-edit" autoFocus
+                      rows={Math.max(3, Math.min(12, editContent.split("\n").length + 1))}
                       value={editContent}
                       onChange={(e) => setEditContent(e.target.value)}
                       onBlur={() => {

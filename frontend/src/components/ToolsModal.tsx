@@ -6,15 +6,17 @@ import { useQuery } from "@tanstack/react-query";
 import { api, type ScopedPayload, type SplitMode, type SplitOptions } from "../api";
 import Modal from "../ui/Modal";
 import {
-  DEFAULT_MARKUP, ROLE_LABELS,
+  DEFAULT_MARKUP, KIND_LABELS, ROLE_LABELS,
   type AuthorCount, type DiffPreview, type MarkupProfile, type MarkupRole,
-  type Role, type SplitPreview,
+  type Role, type SpanKind, type SplitPreview, type StyleItem,
 } from "../types";
 
-export type Tab = "split" | "merge" | "replace" | "rename" | "cleanup" | "roles" | "mentions";
+export type Tab =
+  | "split" | "styles" | "merge" | "replace" | "rename" | "cleanup" | "roles" | "mentions";
 
 const TABS: { key: Tab; label: string; icon: string }[] = [
   { key: "split", label: "Разбор", icon: "✂" },
+  { key: "styles", label: "Стили", icon: "🎨" },
   { key: "merge", label: "Склейка", icon: "⇶" },
   { key: "replace", label: "Замена", icon: "⇄" },
   { key: "rename", label: "Имена", icon: "🏷" },
@@ -90,6 +92,10 @@ export default function ToolsModal({ runId, scope, selectedCount, authors,
   const mentionsQ = useQuery({
     queryKey: ["mentions", runId], queryFn: () => api.getMentions(runId),
     enabled: tab === "mentions" || tab === "cleanup",
+  });
+  const stylesQ = useQuery({
+    queryKey: ["styles", runId], queryFn: () => api.getStyles(runId),
+    enabled: tab === "styles",
   });
 
   // Профиль показываем тот, что действует для выбранной области.
@@ -217,9 +223,31 @@ export default function ToolsModal({ runId, scope, selectedCount, authors,
     }
   }
 
+  /**
+   * Назначает роль виду куска у одной формы строки — и сразу перебирает ею
+   * прогон. Пустая роль стирает правило: форма возвращается к автоопределению.
+   */
+  async function setStyleRole(item: StyleItem, kind: SpanKind, role: Role) {
+    setBusy(true);
+    try {
+      const roles = { ...item.roles };
+      if (role) roles[kind] = role;
+      else delete roles[kind];
+      const r = await api.setStyle(runId, { sig: item.sig, roles });
+      await Promise.all([stylesQ.refetch(), prefsQ.refetch()]);
+      onDone(role
+        ? `«${KIND_LABELS[kind]}» в форме ${r.label} → ${ROLE_LABELS[role]}: ${r.changed}`
+        : `Правило снято: ${r.label}`);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const canRun = tab === "replace" || tab === "rename" ? find.length > 0
     : tab === "cleanup" ? ops.size > 0
-    : tab !== "mentions";
+    : tab !== "mentions" && tab !== "styles";
   const resetPreview = () => setPreview(null);
 
   return (
@@ -231,7 +259,7 @@ export default function ToolsModal({ runId, scope, selectedCount, authors,
           </span>
         )}
         <button className="btn ghost" onClick={onClose}>Закрыть</button>
-        {tab === "mentions" ? (
+        {tab === "styles" ? null : tab === "mentions" ? (
           <button className="btn primary" disabled={busy || !Object.keys(mentionEdits).length}
                   onClick={saveMentions}>Сохранить ники</button>
         ) : (
@@ -254,7 +282,7 @@ export default function ToolsModal({ runId, scope, selectedCount, authors,
         ))}
       </div>
 
-      {tab !== "mentions" && tab !== "rename" && (
+      {tab !== "mentions" && tab !== "rename" && tab !== "styles" && (
         <div className="scope-pick">
           <span className="muted small">Область:</span>
           <button className={`btn sm ${!useSelection ? "primary" : "ghost"}`}
@@ -300,6 +328,8 @@ export default function ToolsModal({ runId, scope, selectedCount, authors,
               </select>
               <button className="btn sm" disabled={busy} onClick={saveProfile}>Сохранить профиль</button>
             </div>
+            <MarkupRow label="***жирный курсив*** / ___то же___" value={markup.strongem}
+                       onChange={(v) => { setMarkup((m) => ({ ...m, strongem: v })); resetPreview(); }} />
             <MarkupRow label="**жирное**" value={markup.strong}
                        onChange={(v) => { setMarkup((m) => ({ ...m, strong: v })); resetPreview(); }} />
             <MarkupRow label="*курсив* / _курсив_" value={markup.em}
@@ -307,11 +337,13 @@ export default function ToolsModal({ runId, scope, selectedCount, authors,
             <MarkupRow label="обычный текст" value={markup.plain}
                        onChange={(v) => { setMarkup((m) => ({ ...m, plain: v })); resetPreview(); }} />
             <p className="hint" style={{ marginTop: 8 }}>
-              «Авто» решает по составу сообщения: если игрок в одном сообщении
-              использовал и <b>**</b>, и <b>*</b> — значит, он их различает, и жирное
-              идёт под речь, курсив под действие. Если разметка соседствует с голым
-              текстом — размеченное это действие, а голый текст речь. Профиль
-              персонажа перебивает общий: конвенция — свойство игрока.
+              «Авто» решает по составу сообщения. <b>***</b> — всегда нарратив: это
+              уровень выше жирного, им обычно отделяют обстановку, а не чьё-то
+              действие. Речь занимает голый текст, если он есть, — тогда разметка
+              идёт под действие; если голого текста нет, речь забирает старший из
+              оставшихся уровней (поэтому в «<b>**</b>реплика<b>**</b>{" "}
+              <b>*</b>действие<b>*</b>» жирное это речь). Профиль персонажа
+              перебивает общий, а правила со вкладки «Стили» — оба.
             </p>
           </fieldset>
 
@@ -351,6 +383,62 @@ export default function ToolsModal({ runId, scope, selectedCount, authors,
               )}
             </div>
           </fieldset>
+        </div>
+      )}
+
+      {tab === "styles" && (
+        <div className="stack">
+          <p className="muted small">
+            Строки, сгруппированные по <b>форме</b>: какие уровни разметки в них есть,
+            стоит ли рядом голый текст, есть ли имя в скобках или тире. Разметив форму
+            один раз, вы размечаете все такие строки прогона — кем бы они ни были
+            написаны. Это надёжнее профиля персонажа: один игрок ведёт нескольких,
+            а форма видна всегда.
+          </p>
+          {stylesQ.isLoading && <span className="spinner" />}
+          {stylesQ.data && (
+            <>
+              <div className="muted small">
+                Форм: <b>{stylesQ.data.items.length}</b> на {stylesQ.data.lines} строк,
+                размечено <b>{stylesQ.data.assigned}</b>
+              </div>
+              {stylesQ.data.items.map((item) => (
+                <div key={item.label + item.count} className="style-item">
+                  <div className="style-head">
+                    <span className="style-sig">{item.label}</span>
+                    <span className="style-count">{item.count} строк</span>
+                    {Object.keys(item.roles).length > 0 && (
+                      <span className="badge ok">размечено</span>
+                    )}
+                  </div>
+                  <div className="style-examples">
+                    {item.examples.map((ex) => ex.text).join("\n")}
+                  </div>
+                  <div className="style-kinds">
+                    {item.kinds.map((kind) => (
+                      <label key={kind} className="style-kind">
+                        <span className="style-sig">{KIND_LABELS[kind]}</span> →
+                        <select className="input" disabled={busy}
+                                value={item.roles[kind] ?? ""}
+                                onChange={(e) => setStyleRole(item, kind, e.target.value as Role)}>
+                          <option value="">авто</option>
+                          {(Object.keys(ROLE_LABELS) as Exclude<Role, "">[]).map((r) => (
+                            <option key={r} value={r}>{ROLE_LABELS[r]}</option>
+                          ))}
+                        </select>
+                      </label>
+                    ))}
+                    {item.kinds.length === 0 && (
+                      <span className="muted small">назначать нечего — форма без разметки</span>
+                    )}
+                  </div>
+                </div>
+              ))}
+              {stylesQ.data.items.length === 0 && (
+                <div className="empty">В логе нет строк — сначала соберите прогон.</div>
+              )}
+            </>
+          )}
         </div>
       )}
 

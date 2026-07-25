@@ -614,15 +614,21 @@ def _profile_for(prefs: dict, author: str | None = None,
 
 def _request_markup(payload: dict) -> dict:
     """Переопределения профиля, пришедшие в теле запроса (только заданные)."""
-    keys = ("strong", "em", "plain", "strip_markup")
+    keys = ("strongem", "strong", "em", "plain", "strip_markup")
     return {k: payload[k] for k in keys if k in payload and payload[k] is not None}
+
+
+def _style_rules(prefs: dict) -> dict[tuple, dict[str, str]]:
+    """Выученные правила стилей прогона: «форма строки → роли её кусков»."""
+    return narrative.load_style_rules(prefs.get("style_rules"))
 
 
 def _segment(text: str, *, prefs: dict, author: str, known: set[str],
              mode: str, overrides: dict) -> list[narrative.Segment]:
     return narrative.segment_text(
         text, mode=mode, known=known,
-        profile=_profile_for(prefs, author, overrides))
+        profile=_profile_for(prefs, author, overrides),
+        rules=_style_rules(prefs))
 
 
 def _to_parts(segments: list[narrative.Segment], base_author: str,
@@ -918,7 +924,8 @@ async def api_detect_roles(run_id: str, payload: dict) -> dict:
         if row["role"] and not narrative.is_informative(row["content"]):
             continue  # перезаписывать нечем — в тексте не осталось признаков роли
         role = narrative.detect_role(
-            row["content"], profile=_profile_for(prefs, row["author"], overrides))
+            row["content"], profile=_profile_for(prefs, row["author"], overrides),
+            rules=_style_rules(prefs))
         if role != row["role"]:
             updates[row["id"]] = role
             preview.append({"id": row["id"], "author": row["author"],
@@ -1064,6 +1071,7 @@ async def api_get_prefs(run_id: str) -> dict:
         "markup": narrative.MarkupProfile.from_dict(prefs.get("markup")).to_dict(),
         "author_markup": prefs.get("author_markup") or {},
         "mentions": prefs.get("mentions") or {},
+        "style_rules": narrative.dump_style_rules(_style_rules(prefs)),
     }
 
 
@@ -1083,6 +1091,9 @@ async def api_set_prefs(run_id: str, payload: dict) -> dict:
     if "mentions" in payload:
         patch["mentions"] = {str(k): str(v).strip()
                              for k, v in (payload["mentions"] or {}).items()}
+    if "style_rules" in payload:
+        patch["style_rules"] = narrative.dump_style_rules(
+            narrative.load_style_rules(payload["style_rules"]))
     return db.update_prefs(run_id, patch)
 
 
@@ -1099,6 +1110,211 @@ async def api_mentions(run_id: str) -> dict:
     items = [{"id": mid, "count": n, "name": known.get(mid, "")}
              for mid, n in sorted(counts.items(), key=lambda kv: -kv[1])]
     return {"items": items, "unresolved": sum(1 for i in items if not i["name"])}
+
+
+# ------------------------------ Стили разметки -------------------------------
+#
+# Стиль — группа строк с одинаковой ФОРМОЙ (см. narrative.signature). Размечая
+# одну строку, пользователь размечает всю группу: конвенция «что значит **» —
+# свойство текста, а не человека, поэтому группировка идёт по форме, а не по
+# имени персонажа и не по отправителю.
+
+def _cluster_lines(run_id: str) -> dict[tuple, list[dict]]:
+    """Строки прогона, разложенные по форме. Порядок внутри группы — как в логе."""
+    groups: dict[tuple, list[dict]] = {}
+    for row in db.iter_run_messages(run_id, include_hidden=True):
+        for line in (row["content"] or "").split("\n"):
+            if not line.strip():
+                continue
+            sig = narrative.signature(line)
+            if not sig:
+                continue
+            groups.setdefault(sig, []).append({"id": row["id"], "text": line.strip(),
+                                               "author": row["author"]})
+    return groups
+
+
+def _style_item(sig: tuple, lines: list[dict], rules: dict, samples: int = 3) -> dict:
+    """Группа для списка стилей: подпись, размер, примеры и что уже назначено."""
+    seen: set[str] = set()
+    examples = []
+    for line in lines:
+        if line["text"] in seen:
+            continue
+        seen.add(line["text"])
+        examples.append(line)
+        if len(examples) >= samples:
+            break
+    return {
+        "sig": narrative.sig_to_json(sig),
+        "label": narrative.signature_label(sig),
+        "count": len(lines),
+        "kinds": narrative.signature_kinds(sig),
+        "roles": rules.get(sig) or {},
+        "examples": examples,
+    }
+
+
+@app.get("/api/runs/{run_id}/styles")
+async def api_styles(run_id: str) -> dict:
+    """Все формы строк прогона — от самой частой к редким."""
+    if not db.get_run(run_id):
+        raise HTTPException(404, "Прогон не найден.")
+    rules = _style_rules(db.get_prefs(run_id))
+    groups = _cluster_lines(run_id)
+    items = [_style_item(sig, lines, rules) for sig, lines in groups.items()]
+    items.sort(key=lambda i: (-i["count"], i["label"]))
+    return {"items": items,
+            "assigned": sum(1 for i in items if i["roles"]),
+            "lines": sum(i["count"] for i in items)}
+
+
+@app.post("/api/runs/{run_id}/styles")
+async def api_set_style(run_id: str, payload: dict) -> dict:
+    """
+    Запоминает правило для формы и (если не preview) перебирает ею прогон.
+
+    Пустой `roles` стирает правило — форма возвращается к автоопределению.
+    """
+    if not db.get_run(run_id):
+        raise HTTPException(404, "Прогон не найден.")
+    sig = narrative.sig_from_json(payload.get("sig"))
+    if not sig:
+        raise HTTPException(400, "Не указана форма строки.")
+
+    roles = {k: v for k, v in (payload.get("roles") or {}).items()
+             if v in narrative.ROLES}
+    prefs = db.get_prefs(run_id)
+    rules = _style_rules(prefs)
+    if roles:
+        rules[sig] = roles
+    else:
+        rules.pop(sig, None)
+
+    changed = _apply_rules(run_id, prefs, rules, only=sig,
+                           preview=bool(payload.get("preview")))
+    if payload.get("preview"):
+        return {"label": narrative.signature_label(sig), **changed}
+    db.update_prefs(run_id, {"style_rules": narrative.dump_style_rules(rules)})
+    return {"label": narrative.signature_label(sig), **changed}
+
+
+def _apply_rules(run_id: str, prefs: dict, rules: dict, *,
+                 only: tuple | None = None, preview: bool = False) -> dict:
+    """
+    Переставляет роли у сообщений, чья форма подпадает под правила.
+
+    Роль ставится только целым сообщениям: у уже разрезанного лога строка и
+    сообщение — одно и то же, а у неразрезанного трогать роль по одной из строк
+    было бы враньём. Поэтому берём сообщения из одной строки.
+    """
+    updates: dict[int, str] = {}
+    items: list[dict] = []
+    for row in db.iter_run_messages(run_id, include_hidden=True):
+        text = (row["content"] or "").strip()
+        if not text or "\n" in text:
+            continue
+        sig = narrative.signature(text)
+        if not sig or (only is not None and sig != only):
+            continue
+        segments = narrative.segment_line(
+            text, known=_known_authors(run_id),
+            profile=_profile_for(prefs, row["author"]), rules=rules)
+        if not segments:
+            continue
+        role = segments[0].role
+        if role and role != row["role"]:
+            updates[row["id"]] = role
+            items.append({"id": row["id"], "author": row["author"],
+                          "before": row["content"], "after": role, "hits": 1})
+    if preview:
+        return {"changed": len(updates), "items": items[:40]}
+    db.apply_field_updates(run_id, "role", updates,
+                           label=f"Стиль разметки ({len(updates)})")
+    return {"changed": len(updates), "items": items[:40]}
+
+
+@app.post("/api/messages/{msg_id}/paint")
+async def api_paint(msg_id: int, payload: dict) -> dict:
+    """
+    Мазок по выделению: кусок становится отдельным постом с заданной ролью.
+
+    Это разрез и простановка роли одним движением — ровно то, что раньше делали
+    двумя операциями. Заодно смотрим, легло ли выделение на границы куска
+    разметки: если да, из мазка выводится правило для всей такой формы, и
+    ответ говорит, скольких ещё строк оно бы коснулось.
+    """
+    msg = db.get_message(msg_id)
+    if not msg:
+        raise HTTPException(404, "Сообщение не найдено.")
+    role = str(payload.get("role") or "")
+    if role not in narrative.ROLES:
+        raise HTTPException(400, "Неизвестная роль.")
+
+    content = msg["content"] or ""
+    start, end = int(payload.get("start", 0)), int(payload.get("end", 0))
+    start, end = max(0, min(start, len(content))), max(0, min(end, len(content)))
+    if start >= end:
+        raise HTTPException(400, "Пустое выделение.")
+
+    line, offset = _line_at(content, start)
+    low, high, kind = narrative.snap_to_span(line, start - offset, end - offset)
+    sig = narrative.signature(line)
+    if kind:
+        # Подтянулись к границам куска — режем по ним, а не по тому, что успела
+        # захватить мышь: обрамление разметки должно уйти вместе со своим текстом.
+        start, end = low + offset, high + offset
+    # Считаем ДО разреза: после него закрашенная строка сменит форму и выпадет
+    # из своей же группы, а полоска показывает «сколько таких ещё».
+    matches = len(_cluster_lines(msg["run_id"]).get(sig) or []) if kind else 0
+
+    # Помним, какой из кусков закрашен: после отбрасывания пустых по индексу
+    # его уже не найти, а роль надо поставить именно ему.
+    # Клей на стыке с закрашенным куском («**действие** - реплика») после
+    # разреза повис бы огрызком, поэтому срезаем — но только сторону разреза.
+    glue = bool(kind)
+    chunks = [
+        (narrative.trim_glue(content[:start], tail=glue), False),
+        (content[start:end].strip(), True),
+        (narrative.trim_glue(content[end:], head=glue), False),
+    ]
+    chunks = [(t, painted) for t, painted in chunks if t]
+
+    if len(chunks) < 2:
+        # Выделено всё сообщение целиком — резать нечего, просто ставим роль.
+        db.update_message(msg_id, role=role)
+        rows = [db.get_message(msg_id)]
+    else:
+        prefs, known = db.get_prefs(msg["run_id"]), _known_authors(msg["run_id"])
+        parts: list[dict] = []
+        for text, painted in chunks:
+            segments = _segment(text, prefs=prefs, author=msg["author"],
+                                known=known, mode="lines", overrides={})
+            made = (_to_parts(segments, msg["author"], True)
+                    or [{"content": text, "author": msg["author"], "role": ""}])
+            if painted:
+                for part in made:
+                    part["role"] = role
+            parts.extend(made)
+        rows = db.split_message(msg_id, parts)
+        if rows is None:
+            raise HTTPException(400, "Разрезать не получилось.")
+
+    return {
+        "items": rows,
+        "rule": {"sig": narrative.sig_to_json(sig), "kind": kind, "role": role,
+                 "label": narrative.signature_label(sig)} if kind else None,
+        "matches": matches,
+    }
+
+
+def _line_at(text: str, pos: int) -> tuple[str, int]:
+    """Строка, в которую попал символ, и её смещение от начала сообщения."""
+    start = text.rfind("\n", 0, pos) + 1
+    end = text.find("\n", pos)
+    if end < 0:
+        end = len(text)
+    return (text[start:end], start)
 
 
 @app.get("/api/runs/{run_id}/audit")

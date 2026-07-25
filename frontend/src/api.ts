@@ -20,7 +20,17 @@ import type {
   Scene,
   SplitPreview,
   SplitPreviewItem,
+  StyleItem,
+  StyleRule,
 } from "./types";
+
+/** Ответ на мазок: что получилось и какое правило из него вывелось. */
+export interface PaintResult {
+  items: Message[];
+  /** null, если выделение не легло на границы куска — обобщать не из чего. */
+  rule: { sig: StyleRule["sig"]; kind: string; role: string; label: string } | null;
+  matches: number;
+}
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -204,6 +214,24 @@ export const api = {
   getMentions: (runId: string) =>
     req<{ items: MentionItem[]; unresolved: number }>(`/api/runs/${runId}/mentions`),
   getAudit: (runId: string) => req<Audit>(`/api/runs/${runId}/audit`),
+
+  // --- Стили: группы строк по форме и правила для них ---
+  getStyles: (runId: string) =>
+    req<{ items: StyleItem[]; assigned: number; lines: number }>(
+      `/api/runs/${runId}/styles`),
+  /** Пустой `roles` стирает правило — форма возвращается к автоопределению. */
+  setStyle: (runId: string, payload: StyleRule & { preview?: boolean }) =>
+    req<DiffPreview & { label: string }>(`/api/runs/${runId}/styles`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  /** Мазок: кусок становится отдельным постом с ролью, из формы выводится правило. */
+  paint: (msgId: number, payload: { start: number; end: number; role: Exclude<Role, ""> }) =>
+    req<PaintResult>(`/api/messages/${msgId}/paint`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
   previewSplit: (msgId: number, payload: SplitOptions) =>
     req<SplitPreviewItem>(`/api/messages/${msgId}/preview-split`, {
       method: "POST",

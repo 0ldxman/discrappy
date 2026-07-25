@@ -125,15 +125,46 @@ export interface SplitPreview {
 export type MarkupRole = "auto" | Exclude<Role, "">;
 
 export interface MarkupProfile {
-  strong: MarkupRole; // **жирное**
-  em: MarkupRole;     // *курсив*, _курсив_
-  plain: MarkupRole;  // неразмеченный текст
+  strongem: MarkupRole; // ***жирный курсив***, ___то же подчёркиваниями___
+  strong: MarkupRole;   // **жирное**
+  em: MarkupRole;       // *курсив*, _курсив_
+  plain: MarkupRole;    // неразмеченный текст
   strip_markup: boolean;
 }
 
 export const DEFAULT_MARKUP: MarkupProfile = {
-  strong: "auto", em: "auto", plain: "auto", strip_markup: true,
+  strongem: "auto", strong: "auto", em: "auto", plain: "auto", strip_markup: true,
 };
+
+/** Вид куска строки: три уровня разметки плюс неразмеченный текст. */
+export type SpanKind = "strongem" | "strong" | "em" | "plain";
+
+export const KIND_LABELS: Record<SpanKind, string> = {
+  strongem: "***",
+  strong: "**",
+  em: "*",
+  plain: "голый текст",
+};
+
+/**
+ * Сигнатура — форма строки: какие уровни разметки, есть ли рядом голый текст,
+ * имя в скобках, тире, кавычки. Ни автора, ни отправителя в ней нет: конвенция
+ * разметки — свойство текста, а не человека (один игрок ведёт нескольких
+ * персонажей, у прокси-ботов отправитель вообще чужой).
+ */
+export type Signature = [string, string][];
+
+export interface StyleRule {
+  sig: Signature;
+  roles: Partial<Record<SpanKind, Exclude<Role, "">>>;
+}
+
+export interface StyleItem extends StyleRule {
+  label: string;
+  count: number;
+  kinds: SpanKind[];
+  examples: { id: number; text: string; author: string }[];
+}
 
 export interface RunPrefs {
   markup: MarkupProfile;
@@ -141,6 +172,8 @@ export interface RunPrefs {
   author_markup: Record<string, MarkupProfile>;
   /** id Discord → ник (не имя персонажа: игрок может вести нескольких). */
   mentions: Record<string, string>;
+  /** Выученные правила: «в такой форме строки *** значит нарратив». */
+  style_rules: StyleRule[];
 }
 
 export interface MentionItem {

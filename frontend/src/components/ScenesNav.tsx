@@ -35,7 +35,7 @@ export default function ScenesNav({ scenes, currentId, activeScene, onJump, onFi
       <div className="chars-head">
         <h2>Сцены <span className="muted small">{scenes.length}</span></h2>
         <span className="row">
-          <button className="btn ghost sm" title="Экспортировать выбранные сцены"
+          <button className="btn ghost sm" title="Экспорт по сценам: выбрать нужные"
                   onClick={() => onExport(scenes.map((s) => s.id))}>⤓</button>
           {activeScene > 0 && (
             <button className="btn ghost sm" title="Показать все сцены"

@@ -11,6 +11,8 @@ import { EXPORT_FORMATS, type ExportFormat, type Scene } from "../types";
 
 type ScopeKind = "run" | "scenes" | "selection" | "filter";
 
+const FORMAT_KEY = "discrapp.export.format";
+
 /** Имя файла из названия прогона: без слэшей и прочего, что ломает сохранение. */
 function slug(title: string): string {
   const clean = title.replace(/[\\/:*?"<>|]+/g, " ").replace(/\s+/g, " ").trim();
@@ -33,7 +35,11 @@ export default function ExportModal({
   onClose: () => void;
 }) {
   const toast = useToast();
-  const [format, setFormat] = useState<ExportFormat>(initialFormat);
+  // Формат помним между вызовами: обычно выгружают одно и то же снова и снова.
+  const [format, setFormat] = useState<ExportFormat>(() => {
+    const saved = localStorage.getItem(FORMAT_KEY) as ExportFormat | null;
+    return EXPORT_FORMATS.some((x) => x.f === saved) ? saved! : initialFormat;
+  });
   const [kind, setKind] = useState<ScopeKind>(
     initialScenes.length ? "scenes" : selectedIds.length ? "selection" : "run");
   const [picked, setPicked] = useState<Set<number>>(new Set(initialScenes));
@@ -124,7 +130,10 @@ export default function ExportModal({
               {EXPORT_FORMATS.map((x) => (
                 <button key={x.f} title={x.hint}
                         className={`btn sm ${format === x.f ? "primary" : "ghost"}`}
-                        onClick={() => setFormat(x.f)}>{x.label}</button>
+                        onClick={() => {
+                          setFormat(x.f);
+                          localStorage.setItem(FORMAT_KEY, x.f);
+                        }}>{x.label}</button>
               ))}
             </div>
             <p className="hint" style={{ marginTop: 6 }}>{info.hint}</p>

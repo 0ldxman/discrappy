@@ -19,6 +19,20 @@ services:
     networks:
       - web_network
     restart: unless-stopped
+  
+  discrapp-mcp:
+    image: ghcr.io/0ldxman/discrappy:latest
+    container_name: discrapp-mcp
+    pull_policy: always
+    command: ["python", "mcp_server.py"]
+    environment:
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "8001"
+    expose:
+      - "8001"
+    networks:
+      - web_network
+    restart: unless-stopped
 
 networks:
   web_network:

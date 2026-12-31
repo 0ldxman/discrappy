@@ -15,6 +15,7 @@ import source_discovery
 import chronology_db
 import research_tools as research
 import scan_tools as scans
+import lore_tools as lore
 
 list_servers = reader.list_servers
 list_channels = reader.list_channels
@@ -75,7 +76,7 @@ def build_mcp() -> FastMCP:
         servers=await reader.list_servers()
         connected=bool(servers["items"])
         return {"status":"ok" if connected else "no_allowed_servers","mode":"live",
-                "archive_connected":connected,"marker":"ECLIPSE-MCP-READY-0.5",
+                "archive_connected":connected,"marker":"ECLIPSE-MCP-READY-0.6",
                 "discord_verified":True,"server_count":len(servers["items"])}
 
     for fn in (list_servers,list_channels,list_archived_threads,channel_info,read_history,
@@ -131,6 +132,17 @@ def build_mcp() -> FastMCP:
         mcp.tool(description=description,annotations=collector,structured_output=True)(fn)
     mcp.tool(description="Повторно поставить в очередь только ошибочные задания, сохраняя курсоры архивов и успешные результаты.",
              annotations=writes,structured_output=True)(scans.scan_retry_errors)
+    # Canon index: protected read-only Git source, private derived graph and FTS index.
+    mcp.tool(description="Состояние локального индекса утверждённого канона: Git commit, узлы, связи, результат последней проверки; не читает весь репозиторий.",
+             annotations=local_read,structured_output=True)(lore.lore_index_status)
+    mcp.tool(description="Обновить производный индекс канона из приватного репозитория по настроенному read-only SSH ключу. Не пишет GitHub или Obsidian. При ошибках сохраняет предыдущий индекс.",
+             annotations=collector,structured_output=True)(lore.lore_refresh)
+    for fn,description in (
+        (lore.lore_search,"Полнотекстовый поиск по утверждённым заметкам, в том числе названиям и псевдонимам. Возвращает краткие фрагменты, ID, ссылки и commit; тип можно ограничить."),
+        (lore.lore_get,"Получить конкретную заметку канона по постоянному ID: свойства, текст ограниченной порцией, ссылки источников и Git commit."),
+        (lore.lore_neighbors,"Исследовать входящие и исходящие типизированные связи вокруг ID в LadybugDB; depth до 3, limit до 50 соседей. MENTIONS означает упоминание ссылкой, не участие. Сохраняет направление связей. Можно фильтровать relation_kinds."),
+    ):
+        mcp.tool(description=description,annotations=annotations,structured_output=True)(fn)
     return mcp
 
 

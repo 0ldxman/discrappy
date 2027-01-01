@@ -14,6 +14,8 @@ import discord_reader as reader
 import source_discovery
 import chronology_db
 import research_tools as research
+import research_batch as batch
+import research_engine as engine
 import scan_tools as scans
 import lore_tools as lore
 
@@ -76,7 +78,7 @@ def build_mcp() -> FastMCP:
         servers=await reader.list_servers()
         connected=bool(servers["items"])
         return {"status":"ok" if connected else "no_allowed_servers","mode":"live",
-                "archive_connected":connected,"marker":"ECLIPSE-MCP-READY-0.6",
+                "archive_connected":connected,"marker":"ECLIPSE-MCP-READY-0.8",
                 "discord_verified":True,"server_count":len(servers["items"])}
 
     for fn in (list_servers,list_channels,list_archived_threads,channel_info,read_history,
@@ -102,6 +104,8 @@ def build_mcp() -> FastMCP:
         (research.research_list,"Список сохранённых исследовательских досье сервера; продолжай с next_offset."),
         (research.research_get,"Досье: overview (цель, этап, контрольная точка, статистика), sources (диапазоны и курсоры), findings (черновые находки), relations (гипотезы связей), с пагинацией."),
         (research.research_messages,"Сохранённые оригиналы сообщений всех выбранных каналов по реальному времени публикации, а не времени лора. next_after_id передавать как after_message_id; если добавлены более ранние источники, начать просмотр заново."),
+        (batch.research_batch,"Основной инструмент последовательного анализа досье: до 200 сообщений, адаптивный бюджет max_chars 4000–40000 (по умолчанию 24000 символов компактного JSON). Сохраняет полный текст, UTC, ID, авторов/упоминания через people (индексы с 0), непустые эмбеды, вложения и ссылки на ответы. Не фильтрует OOC. По next_after_id продолжай чтение; last_message_id подходит для checkpoint только ПОСЛЕ анализа. over_budget означает один слишком длинный оригинал, возвращённый целиком. При более ранних новых источниках перепроверь диапазон."), 
+        (batch.research_message_details,"Прочитать точный сохранённый снимок отдельного сообщения по session_id и message_id, включая URL и все исходные метаданные. Без обращения к Discord. Не изменяет досье."),
     ):
         mcp.tool(description=description,annotations=local_read,structured_output=True)(fn)
     collector=ToolAnnotations(readOnlyHint=False,destructiveHint=False,idempotentHint=False,openWorldHint=True)
@@ -118,6 +122,27 @@ def build_mcp() -> FastMCP:
         (research.research_add_anchors,"Сохранить до 10 точных оригиналов по прямым ссылкам Discord (например, сюжетным новостям из search_messages). Проверяет доступ и сохраняет локально. errors — неуспешные ссылки."),
     ):
         mcp.tool(description=description,annotations=collector,structured_output=True)(fn)
+    # Persistent background archive collector, FTS and explicit source coverage.
+    for fn,description in (
+        (engine.research_queue_status,"Состояние фонового сбора досье: очередь по источникам, курсоры, попытки, ошибки и полный статус регистрации. Работает независимо от чата."),
+        (engine.archive_index_status,"Состояние локального полнотекстового индекса сохранённых сообщений разрешённого сервера. remaining>0 означает неполный индекс."),
+        (engine.archive_search,"Локальный SQLite FTS5 поиск по архиву досье или всего разрешённого сервера; результаты удаляют повторные ID. query — слова AND, фильтры channel_id, author_id (фактический автор), mention_id (упоминание), after_date/before_date UTC, has_attachments, reply_to_id. Возвращает session_id для точного research_message_details. Проверяй index_status; не доказывает отсутствия в невыкачанных источниках."),
+        (engine.research_source_batch,"Компактное последовательное чтение одного зарегистрированного источника (до 200, max_chars 4000–40000). Возвращает исходные ID и next_after_id/last_message_id для отметки точного покрытия. При partial возможны пробелы."),
+        (engine.archive_context,"Сохранённые соседние сообщения того же канала в досье вокруг message_id; компактный формат people, до 21. Не запрашивает Discord; неполный архив может содержать пробелы."),
+        (engine.research_coverage,"Карта фактического покрытия по источникам: collected, screened, analyzed, verified. Счётчики относятся к сохранённым сообщениям, не к полноте Discord. Старые checkpoints не переносятся автоматически."),
+        (engine.research_coverage_ranges,"Просмотреть явно отмеченные непересекающиеся или перекрывающиеся диапазоны покрытия и обоснования. Суммарная карта считает объединение."),
+    ):
+        mcp.tool(description=description,annotations=local_read,structured_output=True)(fn)
+    for fn,description in (
+        (engine.research_enqueue,"Поставить существующие незавершённые source_ids досье (или все его источники) в долговечную фоновую очередь. Не нужно повторно вызывать research_collect. Продолжает после перезапуска, сохраняет курсоры. Только чтение Discord."),
+        (engine.research_queue_control,"Пауза/продолжение/повтор failed (action=pause,resume,retry_failed), всего досье или одного source_id. Пауза вступает в силу после текущего ограниченного пакета. Не удаляет сообщения."),
+    ):
+        mcp.tool(description=description,annotations=collector,structured_output=True)(fn)
+    for fn,description in (
+        (engine.archive_index_step,"Вручную проиндексировать до 1000 сохранённых оригиналов в локальном FTS5; обычно фоновый движок делает это автоматически. Не изменяет Discord или GitHub."),
+        (engine.research_mark_coverage,"Отметить только действительно просмотренный непрерывный диапазон одного зарегистрированного источника по first_message_id,last_message_id. level=screened (просмотр/отбор), analyzed (содержательный разбор), verified (сверка). Обязательное обоснование note; не считать получение пакета анализом. Не канон."),
+    ):
+        mcp.tool(description=description,annotations=writes,structured_output=True)(fn)
     # Resumable metadata-only catalog. No archive content or canon is written.
     for fn,description in (
         (scans.scan_list,"Список сохранённых сканирований разрешённого сервера, с прогрессом."),
@@ -149,4 +174,7 @@ def build_mcp() -> FastMCP:
 if __name__=="__main__":
     import uvicorn
     server=build_mcp()
-    uvicorn.run(server.streamable_http_app(),host=server.settings.host,port=server.settings.port,access_log=False)
+    app=server.streamable_http_app()
+    if os.getenv("ECLIPSE_GUILD_IDS","").strip():
+        engine.attach_worker(app)
+    uvicorn.run(app,host=server.settings.host,port=server.settings.port,access_log=False)

@@ -1,0 +1,25 @@
+{
+  "fixture": "Synthetic 2832 messages, no live Discord access",
+  "raw_30": {
+    "calls": 95,
+    "chars": 1593049,
+    "median_messages": 30,
+    "max_chars": 16949,
+    "seconds": 0.103
+  },
+  "compact_default": {
+    "calls": 29,
+    "chars": 688961,
+    "median_messages": 98,
+    "max_chars": 23959,
+    "seconds": 0.903
+  },
+  "compact_40000": {
+    "calls": 18,
+    "chars": 682680,
+    "median_messages": 166.0,
+    "max_chars": 39991,
+    "seconds": 0.784
+  },
+  "ids_exact": true
+}

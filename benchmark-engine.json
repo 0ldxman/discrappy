@@ -1,0 +1,10 @@
+{
+  "synthetic_snapshots": 30000,
+  "indexed": 30000,
+  "batches": 60,
+  "index_seconds_cpu_io": 1.089,
+  "query_seconds": 0.007,
+  "first_page": 50,
+  "derived_db_growth_bytes": 7122944,
+  "original_count_preserved": true
+}

@@ -2,11 +2,17 @@
 
 The SDK owns OAuth protocol validation (client credentials, redirect URI,
 authorization code, PKCE). This module provides a local consent page and
-short-lived opaque tokens. Restart revokes all sessions.
+short-lived opaque tokens with hashed, persistent session pairs.
 """
 from __future__ import annotations
 
 import html
+import hashlib
+import hmac
+import os
+import sqlite3
+from pathlib import Path
+from contextlib import contextmanager
 import secrets
 import time
 from urllib.parse import urlencode, urlsplit, parse_qsl, urlunsplit
@@ -50,18 +56,22 @@ class OwnerOAuth:
         )
         self.pending:dict[str,tuple[AuthorizationParams,float]]={}
         self.codes:dict[str,AuthorizationCode]={}
-        self.access:dict[str,AccessToken]={}
-        self.refresh:dict[str,RefreshToken]={}
-        self.pairs:dict[str,str]={}
+        self.db_path=Path(os.environ.get("ECLIPSE_OAUTH_DB","/data/eclipse-chronology/oauth/oauth.sqlite3"))
+        self.db_path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+        fd=os.open(self.db_path,os.O_CREAT|os.O_WRONLY,0o600);os.close(fd)
+        self.db_path.chmod(0o600)
+        # Bind grants to current configuration; changing either secret revokes prior grants.
+        self.generation=hmac.new(self.key,("\0".join((base,client_id,client_secret,redirect,auth_method))).encode(),hashlib.sha256).hexdigest()
+        self.idle_days=int(os.environ.get("ECLIPSE_OAUTH_REFRESH_DAYS","90"))
+        if not 1<=self.idle_days<=365:raise ValueError("ECLIPSE_OAUTH_REFRESH_DAYS: 1–365")
+        with self._db() as c:
+            c.execute("DELETE FROM oauth_sessions WHERE generation != ?",(self.generation,))
         self.failures:list[float]=[]
 
     def _clean(self):
         now=time.time()
         self.pending={k:v for k,v in self.pending.items() if v[1]>now}
         self.codes={k:v for k,v in self.codes.items() if v.expires_at>now}
-        self.access={k:v for k,v in self.access.items() if (v.expires_at or 0)>now}
-        self.refresh={k:v for k,v in self.refresh.items() if (v.expires_at or 0)>now}
-        self.pairs={a:r for a,r in self.pairs.items() if r in self.refresh}
         self.failures=[t for t in self.failures if now-t<60]
 
     async def get_client(self, client_id: str):
@@ -132,20 +142,52 @@ class OwnerOAuth:
         self._clean()
         return self.codes.get(authorization_code)
 
-    def _issue(self,client_id,scopes):
-        self._clean()
-        # A new owner connection invalidates old sessions; max one active pair.
-        self.access.clear();self.refresh.clear();self.pairs.clear()
-        if SCOPE not in scopes:
+    @contextmanager
+    def _db(self):
+        c=sqlite3.connect(self.db_path,timeout=10)
+        c.row_factory=sqlite3.Row
+        try:
+            c.execute("""CREATE TABLE IF NOT EXISTS oauth_sessions(
+                family TEXT PRIMARY KEY, generation TEXT NOT NULL, client_id TEXT NOT NULL,
+                access_hash TEXT NOT NULL UNIQUE, refresh_hash TEXT NOT NULL UNIQUE,
+                access_exp INTEGER NOT NULL, refresh_exp INTEGER NOT NULL, absolute_exp INTEGER NOT NULL,
+                previous_hash TEXT, retry_until INTEGER NOT NULL DEFAULT 0)""")
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("DELETE FROM oauth_sessions WHERE refresh_exp<=?",(int(time.time()),))
+            yield c
+            c.commit()
+        except BaseException:
+            c.rollback();raise
+        finally:c.close()
+
+    @staticmethod
+    def _hash(value):
+        return hashlib.sha256(value.encode()).hexdigest()
+
+    def _next_pair(self,old):
+        def derive(kind):
+            return hmac.new(self.key,("\0".join((self.generation,kind,old))).encode(),hashlib.sha256).hexdigest()
+        return derive("access"),derive("refresh")
+
+    def _mint(self,c,client_id,scopes,family=None,absolute_exp=None,previous=None):
+        if client_id!=self.client.client_id or SCOPE not in scopes:
             raise TokenError("invalid_scope","discord:read is required.")
-        a,r=secrets.token_urlsafe(32),secrets.token_urlsafe(32)
+        a,r=self._next_pair(previous) if previous else (secrets.token_urlsafe(32),secrets.token_urlsafe(32))
         now=int(time.time())
-        self.access[a]=AccessToken(token=a,client_id=client_id,scopes=[SCOPE],
-            expires_at=now+3600,resource=self.resource,subject="eclipse-owner")
-        self.refresh[r]=RefreshToken(token=r,client_id=client_id,scopes=[SCOPE],
-            expires_at=now+30*86400,subject="eclipse-owner")
-        self.pairs[a]=r
-        return OAuthToken(access_token=a,refresh_token=r,expires_in=3600,scope=SCOPE)
+        absolute_exp=absolute_exp or now+365*86400
+        expires=min(now+self.idle_days*86400,absolute_exp)
+        access_exp=min(now+3600,expires)
+        family=family or secrets.token_hex(16)
+        c.execute("""INSERT INTO oauth_sessions VALUES(?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(family) DO UPDATE SET access_hash=excluded.access_hash,
+            refresh_hash=excluded.refresh_hash,access_exp=excluded.access_exp,refresh_exp=excluded.refresh_exp,
+            previous_hash=excluded.previous_hash,retry_until=excluded.retry_until""",
+            (family,self.generation,client_id,self._hash(a),self._hash(r),access_exp,expires,absolute_exp,
+             self._hash(previous) if previous else None,now+20 if previous else 0))
+        return OAuthToken(access_token=a,refresh_token=r,expires_in=access_exp-now,scope=SCOPE)
+
+    def _issue(self,client_id,scopes):
+        with self._db() as c:return self._mint(c,client_id,scopes)
 
     async def exchange_authorization_code(self,client,authorization_code):
         code=self.codes.pop(authorization_code.code,None)
@@ -154,25 +196,44 @@ class OwnerOAuth:
         return self._issue(client.client_id,code.scopes)
 
     async def load_refresh_token(self,client,refresh_token):
-        self._clean()
-        return self.refresh.get(refresh_token)
+        if client.client_id!=self.client.client_id:return None
+        with self._db() as c:
+            h=self._hash(refresh_token)
+            row=c.execute("SELECT * FROM oauth_sessions WHERE (refresh_hash=? OR (previous_hash=? AND retry_until>?)) AND generation=? AND client_id=?",
+                (h,h,time.time(),self.generation,client.client_id)).fetchone()
+        if row:return RefreshToken(token=refresh_token,client_id=row["client_id"],scopes=[SCOPE],
+            expires_at=row["refresh_exp"],subject="eclipse-owner")
 
     async def exchange_refresh_token(self,client,refresh_token,scopes):
-        token=self.refresh.pop(refresh_token.token,None)
-        if not token or token.client_id!=client.client_id or (token.expires_at or 0)<=time.time():
-            raise TokenError("invalid_grant","Invalid or expired refresh token.")
-        return self._issue(client.client_id,scopes)
+        with self._db() as c:
+            h=self._hash(refresh_token.token)
+            row=c.execute("SELECT * FROM oauth_sessions WHERE (refresh_hash=? OR (previous_hash=? AND retry_until>?)) AND generation=? AND client_id=?",
+                (h,h,time.time(),self.generation,client.client_id)).fetchone()
+            if not row:raise TokenError("invalid_grant","Invalid or expired refresh token.")
+            if SCOPE not in scopes:raise TokenError("invalid_scope","discord:read is required.")
+            if row["refresh_hash"]!=h:
+                # A bounded, authenticated retry of the SAME refresh request
+                # returns the SAME rotated tokens; no extra grant or raw secrets stored.
+                a,r=self._next_pair(refresh_token.token)
+                if self._hash(r)!=row["refresh_hash"] or self._hash(a)!=row["access_hash"]:
+                    raise TokenError("invalid_grant","Refresh retry mismatched.")
+                return OAuthToken(access_token=a,refresh_token=r,expires_in=max(1,row["access_exp"]-int(time.time())),scope=SCOPE)
+            return self._mint(c,client.client_id,scopes,row["family"],row["absolute_exp"],previous=refresh_token.token)
 
     async def load_access_token(self,token):
-        self._clean()
-        access=self.access.get(token)
-        return access if access and access.resource==self.resource and SCOPE in access.scopes else None
+        with self._db() as c:
+            row=c.execute("SELECT * FROM oauth_sessions WHERE access_hash=? AND generation=? AND client_id=? AND access_exp>?",
+                (self._hash(token),self.generation,self.client.client_id,time.time())).fetchone()
+        if row:return AccessToken(token=token,client_id=row["client_id"],scopes=[SCOPE],
+            expires_at=row["access_exp"],resource=self.resource,subject="eclipse-owner")
 
     async def revoke_token(self,token):
-        if isinstance(token,AccessToken): r=self.pairs.pop(token.token,None)
-        else:r=token.token
-        if r:
-            self.refresh.pop(r,None)
-            for a,linked in list(self.pairs.items()):
-                if linked==r:self.access.pop(a,None);self.pairs.pop(a,None)
-        if isinstance(token,AccessToken):self.access.pop(token.token,None)
+        column="access_hash" if isinstance(token,AccessToken) else "refresh_hash"
+        with self._db() as c:
+            h=self._hash(token.token)
+            if column=="refresh_hash":
+                c.execute("DELETE FROM oauth_sessions WHERE (refresh_hash=? OR (previous_hash=? AND retry_until>?)) AND generation=? AND client_id=?",
+                    (h,h,time.time(),self.generation,self.client.client_id))
+            else:
+                c.execute("DELETE FROM oauth_sessions WHERE access_hash=? AND generation=? AND client_id=?",
+                    (h,self.generation,self.client.client_id))

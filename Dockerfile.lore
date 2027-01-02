@@ -8,9 +8,9 @@ RUN npm run build
 
 FROM python:3.12-slim
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends git openssh-client ca-certificates libstdc++6 && rm -rf /var/lib/apt/lists/*
-COPY requirements.txt requirements-lore.txt ./
-RUN pip install --no-cache-dir -r requirements.txt -r requirements-lore.txt
+RUN apt-get update && apt-get install -y --no-install-recommends git openssh-client ca-certificates libstdc++6 tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng && rm -rf /var/lib/apt/lists/*
+COPY requirements.txt requirements-lore.txt requirements-media.txt ./
+RUN pip install --no-cache-dir -r requirements.txt -r requirements-lore.txt -r requirements-media.txt
 COPY . .
 COPY --from=frontend /app/frontend/dist ./frontend/dist
 ENV DATA_DIR=/data
